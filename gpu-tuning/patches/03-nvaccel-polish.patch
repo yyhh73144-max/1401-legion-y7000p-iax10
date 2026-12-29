@@ -1,0 +1,64 @@
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -2205,9 +2205,16 @@
+         g.version = NVRM_SS_RM_VERSION; g.op = NVRM_SS_RM_SHARE_KAPI;
+         g.kapiDevice = h.kapiDevice; g.kapiMemory = vm->fRmHandle; g.target = p->hClient; g.status = NVRM_SS_OFF;
+         IOService *nvrm = nvAccelNVRM(a);
+-        const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_RM);
++        static const OSSymbol *volatile sSurfRmSym = nullptr;
++        const OSSymbol *sym = sSurfRmSym;
++        if (!sym) {
++            const OSSymbol *created = OSSymbol::withCString(NVRM_SS_FN_RM);
++            if (created) {
++                if (OSCompareAndSwapPtr(nullptr, (void *)created, (void *volatile *)&sSurfRmSym)) sym = created;
++                else { created->release(); sym = sSurfRmSym; }
++            }
++        }
+         if (nvrm && sym && nvrm->callPlatformFunction(sym, false, &g, nullptr, nullptr, nullptr) == kIOReturnSuccess) {}
+-        if (sym) sym->release();
+         p->status = g.status; p->hSrcClient = g.hClient; p->hSrcMemory = g.hObject; p->size = vm->fBytes;
+     }
+     if (p->status == 0) gNVSVOk++; else gNVSVRefused++;
+@@ -2474,6 +2481,19 @@
+     for (unsigned h = 0; h < kNvMaxFB; h++)
+         if (gIopAs[h].pipe == pipe && __atomic_load_n(&gIopAs[h].busy, __ATOMIC_ACQUIRE)) return true;
+     return false;
++}
++static const OSSymbol *nvFlipPureSym(void)
++{
++    static const OSSymbol *volatile sFlipPureSym = nullptr;
++    const OSSymbol *sym = sFlipPureSym;
++    if (!sym) {
++        const OSSymbol *created = OSSymbol::withCString("nvFlipToSurfacePure");
++        if (created) {
++            if (OSCompareAndSwapPtr(nullptr, (void *)created, (void *volatile *)&sFlipPureSym)) sym = created;
++            else { created->release(); sym = sFlipPureSym; }
++        }
++    }
++    return sym;
+ }
+ static void nvAccelIopAsyncRun(void *p0, void *)
+ {
+@@ -2482,9 +2502,8 @@
+     IOSurface *s = e->s; e->s = nullptr;
+   again:
+     nvSurfWaitReady(s->getSurfaceID());   // WindowServer did not wait for this composite; the flip does, off its thread
+-    const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
++    const OSSymbol *sym = nvFlipPureSym();
+     IOReturn rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+-    if (sym) sym->release();
+     const int outcome = nvAccelFlipOutcome(rr);
+     if (outcome == kNvFlipShown) {
+         gIopAsyncRefuseRun = 0;
+@@ -2610,9 +2629,8 @@
+     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
+     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
+     nvSurfWaitReady(s->getSurfaceID());
+-    const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
++    const OSSymbol *sym = nvFlipPureSym();
+     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+-    if (sym) sym->release();
+     if (nvAccelFlipOutcome(rr) == kNvFlipKept) { OSAddAtomic64(1, &gCntIopLate); return true; }
+     if (nvAccelFlipOutcome(rr) == kNvFlipAsleep) return true;   // display asleep: nothing to show, nothing to copy   // the frame on the panel stays
+     if (rr != kIOReturnSuccess) {

@@ -1,0 +1,405 @@
+diff --git a/kexts/NVRM/NVRM.cpp b/kexts/NVRM/NVRM.cpp
+--- a/kexts/NVRM/NVRM.cpp
++++ b/kexts/NVRM/NVRM.cpp
+@@ -318,6 +318,7 @@
+ #define NV_XNU_MAX_CLIENTS 32768
+ class NVRMUserClient;
+ static NVRMUserClient *gNvClients[NV_XNU_MAX_CLIENTS];
++static int             gNvClientsHigh = 0;   // 活跃槽位紧上界（在 gNvClientsLock 下维护），避免扫描全部 32768 项
+ static IOLock         *gNvClientsLock = NULL;
+ #include <kern/clock.h>
+ #if defined(NM_ERA) && NM_ERA < 1010
+@@ -453,6 +454,7 @@
+     static IOReturn sForgetToken(OSObject *target, void *reference, IOExternalMethodArguments *args);
+ public:
+     volatile UInt32 fEvtSeq = 0;
++    volatile SInt32 fEvtWaiters = 0;   // 当前在 sWaitEvent 中等待此客户端的线程数，避免 ISR 空唤醒
+     UInt32 fEvtMagic = 0x4e564556u;
+     static NVRMUserClient *fromNvfp(nv_file_private_t *p);
+     int  pid() const { return fPid; }
+@@ -468,8 +470,9 @@
+     int pid = proc_selfpid();
+     NVRMUserClient *c = NULL;
+     IOLockLock(gNvClientsLock);
+-    for (int i = 0; i < NV_XNU_MAX_CLIENTS && !c; i++) { NVRMUserClient *k = gNvClients[i]; if (k && k->pid() == pid && k->boundFd() == (int)fd) c = k; }
+-    for (int i = 0; i < NV_XNU_MAX_CLIENTS && !c; i++) { NVRMUserClient *k = gNvClients[i]; if (k && k->pid() == pid && !k->everBound() && k->index() == (int)fd) c = k; }
++    const int lim = gNvClientsHigh;
++    for (int i = 0; i < lim && !c; i++) { NVRMUserClient *k = gNvClients[i]; if (k && k->pid() == pid && k->boundFd() == (int)fd) c = k; }
++    for (int i = 0; i < lim && !c; i++) { NVRMUserClient *k = gNvClients[i]; if (k && k->pid() == pid && !k->everBound() && k->index() == (int)fd) c = k; }
+     // The caller keeps this client until nv_xnu_put_client. Taken under the table lock: clientClose empties the slot
+     // under the same lock, so a client still in the table cannot have been freed.
+     if (c && c->cleaned()) c = NULL;
+@@ -2748,15 +2751,21 @@
+     const bool systemCaller = kauth_getuid() < 500;
+     int used = 0, mine = 0, slot = -1;
+     IOLockLock(gNvClientsLock);
+-    for (int i = 0; i < NV_XNU_MAX_CLIENTS; i++) {
++    const int lim = gNvClientsHigh;
++    for (int i = 0; i < lim; i++) {
+         NVRMUserClient *k = gNvClients[i];
+         if (!k) { if (slot < 0) slot = i; continue; }
+         used++;
+         if (k->fPid == pid) mine++;
+     }
++    if (slot < 0 && lim < NV_XNU_MAX_CLIENTS) slot = lim;
+     const bool overPid = mine >= kNvClientsPerPid;
+     const bool overShared = !systemCaller && used >= NV_XNU_MAX_CLIENTS - kNvClientsReserved;
+-    if (slot >= 0 && !overPid && !overShared) { gNvClients[slot] = this; fFd = slot; }
++    if (slot >= 0 && !overPid && !overShared) {
++        gNvClients[slot] = this;
++        fFd = slot;
++        if (slot + 1 > gNvClientsHigh) gNvClientsHigh = slot + 1;
++    }
+     IOLockUnlock(gNvClientsLock);
+     if (overPid || overShared) {
+         static unsigned quotaLogged;
+@@ -2784,7 +2793,13 @@
+     // One winner only: this was a plain bool test-and-set, so two closes could both run the teardown.
+     if (OSCompareAndSwap(0, 1, &fCleaned)) {
+         Gate g(fGate);
+-        if (gNvClientsLock && fFd >= 0) { IOLockLock(gNvClientsLock); gNvClients[fFd] = NULL; nv_pm_close(fPm); IOLockUnlock(gNvClientsLock); }
++        if (gNvClientsLock && fFd >= 0) {
++            IOLockLock(gNvClientsLock);
++            gNvClients[fFd] = NULL;
++            while (gNvClientsHigh > 0 && !gNvClients[gNvClientsHigh - 1]) gNvClientsHigh--;
++            nv_pm_close(fPm);
++            IOLockUnlock(gNvClientsLock);
++        }
+         if (fOwner) { NvXnuPmUse pmUse; rm_cleanup_file_private(NULL, nvState(), &fNvfp); }
+         // The ranges are NOT freed here. clientClose can run while another thread is inside
+         // clientMemoryForType, which reads this array and hands its entries to
+@@ -3041,11 +3056,17 @@
+ {
+     const SInt64 k = OSIncrementAtomic64(&gNvEvtPosts);
+     NVRMUserClient *c = event ? NVRMUserClient::fromNvfp(event->nvfp) : NULL;
+-    if (c) { OSIncrementAtomic64(&gNvEvtMatched); OSIncrementAtomic((volatile SInt32 *)&c->fEvtSeq); thread_wakeup((event_t)&c->fEvtSeq); }
+-    if (k == 999 || k == 99999 || k == 999999)
++    if (c) {
++        OSIncrementAtomic64(&gNvEvtMatched);
++        // 与 sWaitEvent 配对的 Dekker 全屏障：先递增 fEvtSeq 再读 fEvtWaiters，仅在存在真实等待者时唤醒 waitq。
++        OSIncrementAtomic((volatile SInt32 *)&c->fEvtSeq);
++        if (OSAddAtomic(0, &c->fEvtWaiters) > 0)
++            thread_wakeup((event_t)&c->fEvtSeq);
++    }
++    if ((k == 999 || k == 99999 || k == 999999) && nv_xnu_chat())
+         OSReportWithBacktrace("NVRM-xnu: post #%lld caller chain (nv_post_event at %p, isr-thread %d)", (long long)k + 1,
+                               (void *)&nv_post_event, current_thread() == nv_xnu_isr_thread);
+-    if (k < 4 || ((k + 1) & 0x3FFF) == 0)
++    if ((k < 4 || ((k + 1) & 0x3FFF) == 0) && nv_xnu_chat())
+         kprintf("NVRM-xnu: nv_post_event #%lld hEvent 0x%x index %u -> %s | matched %lld, waits %lld, slept %lld\n",
+                 (long long)k + 1, hEvent, index, c ? "connection woken" : "no connection", (long long)gNvEvtMatched,
+                 (long long)gNvEvtWaits, (long long)gNvEvtSlept);
+@@ -3057,7 +3078,7 @@
+     const UInt32 seen = (UInt32)args->scalarInput[0];
+     uint64_t us = args->scalarInput[1]; if (us > 100000) us = 100000;
+     OSIncrementAtomic64(&gNvEvtWaits);
+-    if (us && me->fEvtSeq == seen) {
++    if (us && (UInt32)OSAddAtomic(0, (volatile SInt32 *)&me->fEvtSeq) == seen) {
+         // OSIncrementAtomic returns the value before the increment.
+         if (OSIncrementAtomic(&gNvEvtSleepers) >= kNvEvtMaxSleepers) {
+             // At the ceiling: return the current sequence without parking. This
+@@ -3065,14 +3086,17 @@
+             // result it could not already have seen.
+             OSDecrementAtomic(&gNvEvtSleepers);
+         } else {
++            OSIncrementAtomic(&me->fEvtWaiters);
+             assert_wait_timeout((event_t)&me->fEvtSeq, THREAD_ABORTSAFE, (uint32_t)us, NSEC_PER_USEC);
+-            if (me->fEvtSeq != seen) thread_wakeup((event_t)&me->fEvtSeq);
++            if ((UInt32)OSAddAtomic(0, (volatile SInt32 *)&me->fEvtSeq) != seen)
++                thread_wakeup((event_t)&me->fEvtSeq);
+             OSIncrementAtomic64(&gNvEvtSlept);
+             (void)thread_block(THREAD_CONTINUE_NULL);
++            OSDecrementAtomic(&me->fEvtWaiters);
+             OSDecrementAtomic(&gNvEvtSleepers);
+         }
+     }
+-    args->scalarOutput[0] = me->fEvtSeq;
++    args->scalarOutput[0] = (UInt32)OSAddAtomic(0, (volatile SInt32 *)&me->fEvtSeq);
+     return kIOReturnSuccess;
+ }
+ IOReturn NVRMUserClient::sBindFd(OSObject *target, void *reference, IOExternalMethodArguments *args)
+@@ -3117,14 +3141,17 @@
+     // thousand threads pinned gigabytes of kernel heap, at 16 KiB each costs what its own kernel stack does.
+     if (size == 0 || size > NV_ABSOLUTE_MAX_IOCTL_SIZE) return kIOReturnBadArgument;
+     if (!args->structureInputDescriptor && args->structureInputSize != size) return kIOReturnBadArgument;
+-    void *buf = kern_os_malloc(size);
++    // 高频小载荷 escape（如 48B NVRM_ESC_SURF_DIRTY / GPU_MARK）走栈缓冲，消除每次 ioctl 的堆分配/释放。
++    uint8_t stackBuf[256];
++    const bool useStack = size <= sizeof stackBuf;
++    void *buf = useStack ? (void *)stackBuf : kern_os_malloc(size);
+     if (!buf) return kIOReturnNoMemory;
+-    nvu_memset(buf, 0, size);   // nothing of the heap block's old contents may reach the reply
++    nvu_memset(buf, 0, size);   // nothing of the heap/stack block's old contents may reach the reply
+     if (args->structureInputDescriptor) {
+-        if (args->structureInputDescriptor->prepare() != kIOReturnSuccess) { kern_os_free(buf); return kIOReturnVMError; }
++        if (args->structureInputDescriptor->prepare() != kIOReturnSuccess) { if (!useStack) kern_os_free(buf); return kIOReturnVMError; }
+         const IOByteCount got = args->structureInputDescriptor->readBytes(0, buf, size);
+         args->structureInputDescriptor->complete();
+-        if (got != size) { kern_os_free(buf); return kIOReturnUnderrun; }
++        if (got != size) { if (!useStack) kern_os_free(buf); return kIOReturnUnderrun; }
+     } else nvu_memcpy(buf, args->structureInput, size);
+     IOReturn r = me->esc(cmd, buf, size);
+     if (args->structureOutputDescriptor) {
+@@ -3139,13 +3166,12 @@
+         nvu_memcpy(args->structureOutput, buf, size);
+         args->structureOutputSize = size;
+     }
+-    kern_os_free(buf);
++    if (!useStack) kern_os_free(buf);
+     return r;
+ }
+ IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
+ {
+     Gate g(fGate);
+-    NvMapPendingScope pendingScope;   // a mapping-length slot never outlives this escape
+     if (!fOwner || fOwner->fPassDone < 2) { static bool once; if (!once) { once = true; kprintf("NVRM-xnu: esc 0x%x refused: adapter not up (run nvrmctl go 2)\n", cmd); } return kIOReturnNotReady; }
+     nv_state_t *nv = nvState();
+     NvXnuPmUse pmUse;
+@@ -3191,11 +3217,20 @@
+         if (!accel) { OSDictionary *m = IOService::serviceMatching("NVAccel");
+                       if (m) { accel = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); } }
+         if (!accel) return kIOReturnSuccess;
+-        const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
+-        if (sym) { accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, NULL); sym->release(); }
++        static const OSSymbol *volatile sSurfShareSym = nullptr;
++        const OSSymbol *sym = sSurfShareSym;
++        if (!sym) {
++            const OSSymbol *created = OSSymbol::withCString(NVACCEL_SS_FN);
++            if (created) {
++                if (OSCompareAndSwapPtr(nullptr, (void *)created, (void *volatile *)&sSurfShareSym)) sym = created;
++                else { created->release(); sym = sSurfShareSym; }
++            }
++        }
++        if (sym) accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, NULL);
+         return kIOReturnSuccess;
+     }
+     default: {
++        NvMapPendingScope pendingScope;   // 仅 RM ioctl 会经由 nv_acquire_file_va 写入待映射长度槽
+         // a channel allocation is the mark that this client has work for the GPU (RTD3 idle test); read the class before RM reuses the buffer
+         const int mark = nvrm_alloc_marks_work(cmd, data, size);
+         NV_STATUS st = rm_ioctl(NULL, nv, &fNvfp, cmd, data, size);
+diff --git a/kexts/NVRM/os-nvkms-xnu.cpp b/kexts/NVRM/os-nvkms-xnu.cpp
+--- a/kexts/NVRM/os-nvkms-xnu.cpp
++++ b/kexts/NVRM/os-nvkms-xnu.cpp
+@@ -361,7 +361,7 @@
+     void *dataPtr; NvU32 dataU32;
+     NvBool isRefPtr, cancel, complete;
+ };
+-static void kms_timer_release(struct nvkms_timer_t *t) { thread_call_free(t->call); kern_os_free(t); }
++static void kms_timer_release(struct nvkms_timer_t *t) { if (t->call) thread_call_free(t->call); kern_os_free(t); }
+ static void kms_timer_execute(struct nvkms_timer_t *t)
+ {
+     void *dataPtr;
+@@ -412,11 +412,27 @@
+     if (!t) return NULL;
+     nvu_memset(t, 0, sizeof *t);
+     t->proc = proc; t->dataPtr = dataPtr; t->dataU32 = dataU32; t->isRefPtr = isRefPtr;
+-    t->call = thread_call_allocate(kms_timer_fire, t);
+-    if (!t->call) { kern_os_free(t); return NULL; }
+     if (isRefPtr) nvkms_inc_ref((struct nvkms_ref_ptr *)dataPtr);
+-    if (usec == 0) thread_call_enter(t->call);
+-    else { uint64_t deadline; clock_interval_to_deadline((uint32_t)(usec > 0xffffffffull ? 0xffffffffu : usec), kMicrosecondScale, &deadline); thread_call_enter_delayed(t->call, deadline); }
++    if (usec == 0) {
++        // 立即执行的回调（每中断 1:1 触发）直接入队 gKmsTimerWorker，免去每次 thread_call 分配/释放与二次跳转。
++        IOSimpleLockLock(gKmsTimerQueueLock);
++        if (gKmsTimerTail) gKmsTimerTail->next = t;
++        else gKmsTimerHead = t;
++        gKmsTimerTail = t;
++        gKmsTimerDepth++;
++        if (gKmsTimerDepth > gKmsTimerMaxDepth) gKmsTimerMaxDepth = gKmsTimerDepth;
++        IOSimpleLockUnlock(gKmsTimerQueueLock);
++        thread_call_enter(gKmsTimerWorker);
++        return t;
++    }
++    t->call = thread_call_allocate(kms_timer_fire, t);
++    if (!t->call) {
++        if (isRefPtr) nvkms_dec_ref((struct nvkms_ref_ptr *)dataPtr);
++        kern_os_free(t);
++        return NULL;
++    }
++    uint64_t deadline; clock_interval_to_deadline((uint32_t)(usec > 0xffffffffull ? 0xffffffffu : usec), kMicrosecondScale, &deadline);
++    thread_call_enter_delayed(t->call, deadline);
+     return t;
+ }
+ nvkms_timer_handle_t *nvkms_alloc_timer(nvkms_timer_proc_t *proc, void *dataPtr, NvU32 dataU32, NvU64 usec)
+@@ -433,7 +449,8 @@
+     if (!t) return;
+     if (t->complete) { kms_timer_release(t); return; }
+     t->cancel = NV_TRUE;
+-    if (thread_call_cancel(t->call)) kms_timer_release(t);
++    // t->call == NULL 表示已直接入队，kms_timer_execute 持有 gKmsLock 后会见 t->cancel==TRUE 并释放。
++    if (t->call && thread_call_cancel(t->call)) kms_timer_release(t);
+ }
+ 
+ void nvkms_event_queue_changed(nvkms_per_open_handle_t *pOpenKernel, NvBool eventsAvailable)
+diff --git a/kexts/NVRM/os-xnu.cpp b/kexts/NVRM/os-xnu.cpp
+--- a/kexts/NVRM/os-xnu.cpp
++++ b/kexts/NVRM/os-xnu.cpp
+@@ -336,6 +336,10 @@
+ #define NV_XNU_MAX_MAPS 8192
+ static nv_xnu_map nv_xnu_maps[NV_XNU_MAX_MAPS];
+ static unsigned nv_xnu_maps_high;
++// 空闲槽游标与日志计数器（仅在 nv_xnu_maps_lock 内读写），避免每次映射从 0 线性扫表和无节制 kprintf。
++static unsigned nv_xnu_maps_hint;
++static unsigned nv_xnu_map_calls;
++static bool nv_xnu_map_verbose;
+ // Two writers used to be able to pick the same free slot, and a release could clear an entry while a lookup
+ // was reading it, which is a double release of the same map or a lookup over a freed one. The writers
+ // (os_map_kernel_space, os_unmap_kernel_space) are the only paths that allocate or clear a slot and both run
+@@ -346,6 +350,8 @@
+ static IOLock *nv_xnu_maps_lock;
+ extern "C" bool nv_xnu_maps_init(void)
+ {
++    int v = 0;
++    nv_xnu_map_verbose = (PE_parse_boot_argn("nvrmmaplog", &v, sizeof v) && v) || PE_parse_boot_argn("-nvrmmaplog", &v, sizeof v);
+     if (!nv_xnu_maps_lock) nv_xnu_maps_lock = IOLockAlloc();
+     return nv_xnu_maps_lock != NULL;
+ }
+@@ -355,19 +361,30 @@
+     m->md = md; m->map = map; m->phys = phys; m->size = size; m->alias = alias;
+     __atomic_store_n(&m->va, va, __ATOMIC_RELEASE);
+ }
++static inline int nv_xnu_map_alloc_slot_locked(void)
++{
++    // 维护最低空闲槽下界，避免连续分配把 nv_xnu_maps_high 永久推向 8192。
++    for (unsigned i = nv_xnu_maps_hint; i < NV_XNU_MAX_MAPS; i++) {
++        if (nv_xnu_maps[i].va == NULL) {
++            nv_xnu_maps_hint = i + 1;
++            const unsigned cur = __atomic_load_n(&nv_xnu_maps_high, __ATOMIC_RELAXED);
++            if (i + 1 > cur) __atomic_store_n(&nv_xnu_maps_high, i + 1, __ATOMIC_RELEASE);
++            return (int)i;
++        }
++    }
++    return -1;
++}
+ void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size, NvU32 mode)
+ {
+     IOOptionBits cache = (mode == NV_MEMORY_CACHED) ? kIOMapDefaultCache : (mode == NV_MEMORY_WRITECOMBINED ? kIOMapWriteCombineCache : kIOMapInhibitCache);
+-    kprintf("NVRM-xnu: >os_map_kernel_space start=0x%llx size=0x%llx mode=%u\n", start, size, mode);
++    if (nv_xnu_map_verbose)
++        kprintf("NVRM-xnu: >os_map_kernel_space start=0x%llx size=0x%llx mode=%u\n", start, size, mode);
+     if (!nv_pm_is_gpu(start, size)) {
+         void *cookie = NULL; void *ava = nv_pm_alias(start, size, &cookie);
+         if (ava) {
+             IOLockLock(nv_xnu_maps_lock);
+-            for (int i = 0; i < NV_XNU_MAX_MAPS; i++) if (nv_xnu_maps[i].va == NULL) {
+-                nv_xnu_map_publish(&nv_xnu_maps[i], NULL, NULL, ava, start, size, cookie);
+-                if ((unsigned)i + 1 > nv_xnu_maps_high) nv_xnu_maps_high = (unsigned)i + 1;
+-                break;
+-            }
++            int slot = nv_xnu_map_alloc_slot_locked();
++            if (slot >= 0) nv_xnu_map_publish(&nv_xnu_maps[slot], NULL, NULL, ava, start, size, cookie);
+             IOLockUnlock(nv_xnu_maps_lock);
+             return ava;
+         }
+@@ -380,13 +397,17 @@
+     void *va = map ? (void *)map->getVirtualAddress() : NULL;
+     if (!va) return NULL;
+     IOLockLock(nv_xnu_maps_lock);
+-    for (int i = 0; i < NV_XNU_MAX_MAPS; i++) if (nv_xnu_maps[i].va == NULL) {
+-        nv_xnu_map_publish(&nv_xnu_maps[i], md, map, va, start, size, NULL);
+-        if ((unsigned)i + 1 > nv_xnu_maps_high) nv_xnu_maps_high = (unsigned)i + 1;
++    int slot = nv_xnu_map_alloc_slot_locked();
++    if (slot >= 0) {
++        nv_xnu_map_publish(&nv_xnu_maps[slot], md, map, va, start, size, NULL);
+         const unsigned high = nv_xnu_maps_high;
++        const unsigned call = ++nv_xnu_map_calls;
+         IOLockUnlock(nv_xnu_maps_lock);
+-        kprintf("NVRM-xnu:   mapped -> 0x%llx (slot %d, high water %u/%u)\n",
+-                (unsigned long long)(uintptr_t)va, i, high, (unsigned)NV_XNU_MAX_MAPS);
++        // 默认仅记录前 16 次和每 4096 次映射，避免每秒数十次映射放大内核日志锁开销。
++        if (nv_xnu_map_verbose || call <= 16 || (call & 4095u) == 0)
++            kprintf("NVRM-xnu:   map #%u start=0x%llx size=0x%llx -> 0x%llx (slot %d, high water %u/%u)\n",
++                    call, (unsigned long long)start, (unsigned long long)size,
++                    (unsigned long long)(uintptr_t)va, slot, high, (unsigned)NV_XNU_MAX_MAPS);
+         return va;
+     }
+     IOLockUnlock(nv_xnu_maps_lock);
+@@ -402,9 +423,8 @@
+ }
+ NvU64 nv_xnu_phys_for_kernel_va(const void *va)
+ {
+-    // Lookups stop at the high-water mark (every slot ever filled is below it), so a larger table costs nothing
+-    // until it is actually used.
+-    for (unsigned i = 0; i < nv_xnu_maps_high; i++) {
++    const unsigned high = __atomic_load_n(&nv_xnu_maps_high, __ATOMIC_ACQUIRE);
++    for (unsigned i = 0; i < high; i++) {
+         const char *base = (const char *)__atomic_load_n(&nv_xnu_maps[i].va, __ATOMIC_ACQUIRE);
+         if (base && (const char *)va >= base && (const char *)va < base + nv_xnu_maps[i].size)
+             return nv_xnu_maps[i].phys + (NvU64)((const char *)va - base);
+@@ -414,13 +434,17 @@
+ void NV_API_CALL os_unmap_kernel_space(void *va, NvU64 size)
+ { NV_XNU_TRC;
+     IOLockLock(nv_xnu_maps_lock);
+-    for (unsigned i = 0; i < nv_xnu_maps_high; i++) if (nv_xnu_maps[i].va == va) {
++    unsigned high = __atomic_load_n(&nv_xnu_maps_high, __ATOMIC_RELAXED);
++    for (unsigned i = 0; i < high; i++) if (nv_xnu_maps[i].va == va) {
+         // The va goes first, so a lookup running beside this never walks into an entry being torn down.
+         __atomic_store_n(&nv_xnu_maps[i].va, (void *)NULL, __ATOMIC_RELEASE);
+         IOMemoryDescriptor *md = nv_xnu_maps[i].md; IOMemoryMap *map = nv_xnu_maps[i].map;
+         void *alias = nv_xnu_maps[i].alias;
+         nv_xnu_maps[i].md = NULL; nv_xnu_maps[i].map = NULL; nv_xnu_maps[i].alias = NULL;
+         nv_xnu_maps[i].phys = 0; nv_xnu_maps[i].size = 0;
++        if (i < nv_xnu_maps_hint) nv_xnu_maps_hint = i;
++        while (high > 0 && nv_xnu_maps[high - 1].va == NULL) high--;
++        __atomic_store_n(&nv_xnu_maps_high, high, __ATOMIC_RELEASE);
+         IOLockUnlock(nv_xnu_maps_lock);
+         if (alias) nv_pm_alias_drop(alias);
+         else { if (map) map->release(); if (md) md->release(); }
+@@ -430,7 +454,8 @@
+ }
+ int nv_xnu_kmap_overlap(NvU64 phys, NvU64 len)
+ {
+-    for (unsigned i = 0; i < nv_xnu_maps_high; i++) {
++    const unsigned high = __atomic_load_n(&nv_xnu_maps_high, __ATOMIC_ACQUIRE);
++    for (unsigned i = 0; i < high; i++) {
+         if (!__atomic_load_n(&nv_xnu_maps[i].va, __ATOMIC_ACQUIRE) || nv_xnu_maps[i].alias) continue;
+         if (phys < nv_xnu_maps[i].phys + nv_xnu_maps[i].size && nv_xnu_maps[i].phys < phys + len) return 1;
+     }
+diff --git a/kexts/NVRM/os-xnu2.cpp b/kexts/NVRM/os-xnu2.cpp
+--- a/kexts/NVRM/os-xnu2.cpp
++++ b/kexts/NVRM/os-xnu2.cpp
+@@ -269,8 +269,11 @@
+ }
+ static void nv_q_free_snap(NvU64 *snap, NvU64 n) { if (snap) IOFree(snap, (vm_size_t)(n * 8)); }
+ 
++static bool nv_diag_on(void);
+ static void nv_q_put(nv_xnu_alloc *a)
+ {
++    // 2 秒 / 256 MB 晚写快照隔离仅用于 nvrmdiag=1 诊断；非诊断模式下直接释放（nv_pm_retire 与 nv_xnu_kmap_overlap 仍全量生效）。
++    if (!nv_diag_on()) { nv_q_release(a); return; }
+     if (!nv_q_lock || !a->va) { if (a->va == NULL) OSIncrementAtomic64((volatile SInt64 *)&nv_q_nova); nv_q_release(a); return; }
+     NvU64 now = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+     NvU64 phys0 = a->md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+@@ -1164,9 +1167,11 @@
+     if (nv_diag_on()) nv_pv_start();   // detect-only page sentinel thread from the class-F panic hunt
+     *priv_data = a;
+     if (nv_xnu_live_n < 512) nv_xnu_live[nv_xnu_live_n++] = a;
+-    nv_watch_init(); nv_q_init(); OSIncrementAtomic64((volatile SInt64 *)&nv_watch_allocs); OSAddAtomic64((SInt64)bytes, (volatile SInt64 *)&nv_watch_bytes_seen);
+-    if (contiguous) nv_watch_range("ALLOC", pte_array[0], bytes, pte_array[0], bytes, cache_type, contiguous);
+-    else for (NvU32 i = 0; i < n; i++) nv_watch_range("ALLOC", pte_array[i], PAGE_SIZE, pte_array[0], bytes, cache_type, contiguous);
++    if (nv_diag_on()) {
++        nv_watch_init(); nv_q_init(); OSIncrementAtomic64((volatile SInt64 *)&nv_watch_allocs); OSAddAtomic64((SInt64)bytes, (volatile SInt64 *)&nv_watch_bytes_seen);
++        if (contiguous) nv_watch_range("ALLOC", pte_array[0], bytes, pte_array[0], bytes, cache_type, contiguous);
++        else for (NvU32 i = 0; i < n; i++) nv_watch_range("ALLOC", pte_array[i], PAGE_SIZE, pte_array[0], bytes, cache_type, contiguous);
++    }
+     if (nv_xnu_chat()) kprintf("NVRM-xnu:   pages ok va=0x%llx pte[0]=0x%llx\n", (unsigned long long)(uintptr_t)va, pte_array[0]);
+     return NV_OK;
+ }
+@@ -1174,13 +1179,14 @@
+ {
+     TRC; nv_xnu_alloc *a = (nv_xnu_alloc *)priv_data; if (!a) return NV_OK;
+     for (int i = 0; i < nv_xnu_live_n; i++) if (nv_xnu_live[i] == a) nv_xnu_live[i] = NULL;
+-    OSIncrementAtomic64((volatile SInt64 *)&nv_watch_frees);
++    const bool diag = nv_diag_on();
++    if (diag) OSIncrementAtomic64((volatile SInt64 *)&nv_watch_frees);
+     bool pinned = false;
+     for (NvU64 off = 0; off < a->bytes; ) {
+         IOByteCount len = 0; addr64_t p = a->md->getPhysicalSegment((IOByteCount)off, &len, kIOMemoryMapperNone);
+         if (!p || !len) break;
+         if (off + len > a->bytes) len = (IOByteCount)(a->bytes - off);
+-        nv_watch_range("FREE", p, len, a->md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone), a->bytes, a->cache, a->contig);
++        if (diag) nv_watch_range("FREE", p, len, a->md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone), a->bytes, a->cache, a->contig);
+         if (nv_xnu_kmap_overlap(p, len)) pinned = true;
+         off += len;
+     }

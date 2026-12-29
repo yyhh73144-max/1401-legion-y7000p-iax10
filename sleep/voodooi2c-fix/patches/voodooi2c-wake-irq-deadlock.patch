@@ -1,0 +1,186 @@
+--- a/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CControllerDriver.cpp
++++ b/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CControllerDriver.cpp
+@@ -191,22 +191,28 @@
+ }
+ 
+ void VoodooI2CControllerDriver::handleInterrupt(OSObject* target, void* refCon, IOService* nubDevice, int source) {
+-    /* Direct interrupt context. Do NOT block the thread by memory allocation, IOLog, IOLockLock, command_gate->runAction, ... */
+-    nub->disableInterrupt(0);
+-
++    /* Direct interrupt context. Do NOT block the thread by memory allocation, IOLog, IOLockLock, command_gate->runAction, ...
++     * Do NOT call nub->disableInterrupt(0)/enableInterrupt(0) here: on shared level-triggered GSIs they acquire
++     * IOSharedInterruptController::controllerLock inside primary IRQ context while leaving IO-APIC masking unchanged,
++     * and can undo a concurrent stopI2CInterrupt()->disableInterrupt(0). DesignWare HW masking + LAPIC EOI serialization
++     * already serialize this ISR. */
+     UInt32 status, enabled;
+ 
+     if (!bus_device.awake) {
+-        goto exit;
++        return;
+     }
+ 
+     enabled = readRegister(DW_IC_ENABLE);
+     status = readRegister(DW_IC_RAW_INTR_STAT);
+ 
+-    if (!enabled || !(status &~DW_IC_INTR_ACTIVITY) || status == 0xFFFFFFFF)
+-        goto exit;
++    if (!enabled || !(status & ~DW_IC_INTR_ACTIVITY) || status == 0xFFFFFFFF) {
++        return;
++    }
+ 
+     status = readClearInterruptBits();
++    if (!status) {
++        return;
++    }
+ 
+     if (status & DW_IC_INTR_TX_ABRT) {
+         bus_device.command_error |= DW_IC_ERR_TX_ABRT;
+@@ -232,9 +238,6 @@
+         writeRegister(0, DW_IC_INTR_MASK);
+         writeRegister(status, DW_IC_INTR_MASK);
+     }
+-
+-exit:
+-    nub->enableInterrupt(0);
+ }
+ 
+ bool VoodooI2CControllerDriver::init(OSDictionary* properties) {
+@@ -298,19 +301,19 @@
+ 
+     if (sleep == THREAD_TIMED_OUT) {
+         IOLog("%s::%s Timeout waiting for bus to accept transfer request\n", getName(), bus_device.name);
++        toggleInterrupts(kVoodooI2CStateOff);
+         initialiseBus();
++        readRegister(DW_IC_CLR_INTR);
+         return kIOReturnTimeout;
+     }
+ 
+     /*
+-     * We must disable the adapter before returning and signalling the end
+-     * of the current transfer. Otherwise the hardware might continue
+-     * generating interrupts which in turn causes a race condition with
+-     * the following transfer.  Needs some more investigation if the
+-     * additional interrupts are a hardware bug or this driver doesn't
+-     * handle them correctly yet.
++     * Mask and disable the adapter before returning and signalling the end
++     * of the current transfer so the controller remains silent between transfers.
+      */
++    toggleInterrupts(kVoodooI2CStateOff);
+     toggleBusState(kVoodooI2CStateOff);
++    readRegister(DW_IC_CLR_INTR);
+ 
+     if (bus_device.message_error)
+         return kIOReturnError;
+@@ -467,7 +470,7 @@
+ void VoodooI2CControllerDriver::releaseResources() {
+     stopI2CInterrupt();
+ 
+-    if (command_gate) {
++    if (command_gate && work_loop) {
+         work_loop->removeEventSource(command_gate);
+     }
+ 
+@@ -476,6 +479,7 @@
+ 
+     if (i2c_bus_lock) {
+         IOLockFree(i2c_bus_lock);
++        i2c_bus_lock = nullptr;
+     }
+ }
+ 
+@@ -526,7 +530,7 @@
+ }
+ 
+ IOReturn VoodooI2CControllerDriver::setPowerState(unsigned long whichState, IOService *whatDevice) {
+-    if (whatDevice != this)
++    if (whatDevice != this || !i2c_bus_lock)
+         return kIOPMAckImplied;
+ 
+     // Ensure we are not in the middle of a i2c session.
+@@ -534,15 +538,21 @@
+     if (whichState == 0) {  // index of kIOPMPowerOff state in VoodooI2CIOPMPowerStates
+         if (bus_device.awake) {
+             bus_device.awake = false;
++            toggleInterrupts(kVoodooI2CStateOff);
+             toggleBusState(kVoodooI2CStateOff);
++            readRegister(DW_IC_CLR_INTR);
+             stopI2CInterrupt();
+             IOLog("%s::%s Going to sleep\n", getName(), bus_device.name);
+         }
+     } else {
+         if (!bus_device.awake) {
+-            toggleBusState(kVoodooI2CStateOn);
++            // After S3 LPSS reset, DW_IC_INTR_MASK defaults to 0x08FF (TX_EMPTY unmasked).
++            // Keep DW_IC_ENABLE off, mask & clear interrupts, and program bus timing before
++            // exposing awake=true or registering the shared IRQ.
++            toggleInterrupts(kVoodooI2CStateOff);
+             initialiseBus();
+             toggleInterrupts(kVoodooI2CStateOff);
++            readRegister(DW_IC_CLR_INTR);
+             bus_device.awake = true;
+             startI2CInterrupt();
+             IOLog("%s::%s Woke up\n", getName(), bus_device.name);
+@@ -575,10 +585,6 @@
+         goto exit;
+     }
+ 
+-    PMinit();
+-    nub->joinPMtree(this);
+-    registerPowerDriver(this, VoodooI2CIOPMPowerStates, kVoodooI2CIOPMNumberPowerStates);
+-
+     if (getBusConfig() != kIOReturnSuccess) {
+         IOLog("%s::%s Warning: Error getting bus config, using defaults where necessary\n", getName(), bus_device.name);
+     } else {
+@@ -603,15 +609,22 @@
+ 
+     if (initialiseBus() != kIOReturnSuccess) {
+         IOLog("%s::%s Could not initialise bus\n", getName(), bus_device.name);
+-        return false;
++        goto exit;
+     }
+ 
+     toggleInterrupts(kVoodooI2CStateOff);
++    readRegister(DW_IC_CLR_INTR);
+ 
+     if (startI2CInterrupt() != kIOReturnSuccess) {
+         goto exit;
+     }
+ 
++    // Register with IOPower only after bus init and IRQ registration succeed so a failed
++    // start() (e.g., interrupt-less I2C0) never remains in IOPower with a freed i2c_bus_lock.
++    PMinit();
++    nub->joinPMtree(this);
++    registerPowerDriver(this, VoodooI2CIOPMPowerStates, kVoodooI2CIOPMNumberPowerStates);
++
+     setProperty("VoodooI2CServices Supported", kOSBooleanTrue);
+ 
+     registerService();
+@@ -636,14 +649,17 @@
+ 
+     OSSafeReleaseNULL(device_nubs);
+ 
++    PMstop();
++
+     if (bus_device.awake) {
++        bus_device.awake = false;
++        toggleInterrupts(kVoodooI2CStateOff);
+         toggleBusState(kVoodooI2CStateOff);
++        readRegister(DW_IC_CLR_INTR);
+     }
+ 
+     releaseResources();
+ 
+-    PMstop();
+-
+     super::stop(provider);
+ }
+ 
+@@ -682,6 +698,8 @@
+ }
+ 
+ IOReturn VoodooI2CControllerDriver::transferI2C(VoodooI2CControllerBusMessage* messages, int number) {
++    if (!i2c_bus_lock || !command_gate)
++        return kIOReturnNotReady;
+     IOLockLock(i2c_bus_lock);
+     IOReturn ret = command_gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &VoodooI2CControllerDriver::transferI2CGated), messages, &number);
+     IOLockUnlock(i2c_bus_lock);

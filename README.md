@@ -1,8 +1,14 @@
 # 1401-legion-y7000p-iax10
 
-联想拯救者 **Y7000P 2025 (IAX10)** 在 **macOS 26.7.3 Tahoe (`25G342`)** + **1401 / NullMoth `3.4.1`** 上的全套外设适配项目，包含已实机验证的：**扬声器/麦克风/音量调优、12 位屏幕亮度滑块修复、原生 APIC 触控板 + `Fn+F10` 开关联动、微信 TCC 权限恢复说明、以及 `Win ↔ Ctrl` 键位互换**。
+联想拯救者 **Y7000P 2025 (IAX10)** 在 **macOS 26.7.3 Tahoe (`25G342`)** + **1401 / NullMoth `3.4.1`** 上的全套深度适配与性能优化项目，涵盖已实机冷启动验证通过（**53/53 PASS**）的：
+- **蓝牙修复**（消除 `bluetoothd` 997 次 UART 崩溃死循环，`Transport: USB` + `BtRpaFix` 内核版本锁定）
+- **专属 USB 端口定制**（`UTBMap.kext` 恢复全部 4 个 PCH USB 3.2 高速口、4 个内置设备正确标为 Internal、解除 USB4 `TDM0` 误劫持）
+- **外接显示器 HDMI / DP 音频 + USB 音频恢复**（迁移 `VoodooHDA` 为 `/Library/Extensions` 动态链接 `LE` 版，根治 `IOAudioFamily` 重名冲突，同时解锁 `NMXAudio`、`AppleUSBAudio` 与内置 ALC287）
+- **防睡死与 `VoodooI2C 2.9.1` S3 唤醒死锁根治**（修复无中断 `I2C0` 僵尸驱动 `data.kalloc.16` UAF 锁混淆导致的 5 秒自旋锁 Panic + `pmset` 防睡死收紧）
+- **RTX 5060 渲染效率深度优化**（用户态 P1–P7 + Electron/Chromium 异步表面上传消除滚动掉帧 + 硬件 `OpImageSampleExplicitLod(0.0)` 模糊提速 3× + 内核 `NVRM`/`NVRMFB`[原生 12-bit 亮度 v3]/`NVAccel` 优化，保持 `1600×1000 HiDPI @ 240Hz` 清晰字体与完整代码签名 `NMTrust` 16/16 放行）
+- **基础外设适配**（ALC287 扬声器/麦克风调优、12-bit 亮度曲线、原生 APIC 触控板 + `Fn+F10` 联动、`Win ↔ Ctrl` 键位互换、微信 TCC 权限恢复）
 
-> **隐私与合规声明**：本仓库**不包含**任何专有 Intel/Realtek 固件、Windows 驱动、Apple `KernelCollections`、NullMoth `NVRMFB` 二进制、OpenCore `config.plist` 或 SMBIOS 序列号/UUID。所有系统/EFI 修改脚本均支持 `--dry-run`、自动备份与一键回滚，**绝不自动重启**。
+> **隐私与合规声明**：本仓库**不包含**任何专有 Intel/Realtek 固件、Windows 驱动、Apple `KernelCollections`、编译后的 NullMoth 二进制、OpenCore `config.plist`、MAC 地址、磁盘 UUID 或 SMBIOS 序列号/UUID。所有系统/EFI 修改脚本均支持 `--dry-run`、自动备份与一键回滚，**绝不自动重启**。
 
 ---
 
@@ -11,83 +17,86 @@
 | 项目 | 规格 |
 | --- | --- |
 | 机型 | Lenovo Legion Y7000P 2025 (`IAX10`) |
-| CPU | Intel Core Ultra 7 255HX (Arrow Lake-HX) |
-| dGPU | NVIDIA GeForce RTX 5060 Laptop (`10de:2d59`, subsys `17aa:8015`) |
-| 内屏 | CSOT `MNG007DA6-2` (`0e77:1659`, 2560×1600@240, eDP AUX) |
-| 声卡控制器 / Codec | `8086:7f50` (class `0x040100`, subsys `17aa:3d73`) / **Realtek ALC287** (`0x10ec0287`, codec subsys `17aa:3908`) |
+| CPU | Intel Core Ultra 7 255HX (Arrow Lake-HX, 20C) |
+| dGPU | NVIDIA GeForce RTX 5060 Laptop (`10de:2d59`, GB206-B, 8 GiB VRAM/BAR1, 音频 `10de:22eb`) |
+| 内屏 | CSOT `MNG007DA6-2` (`0e77:1659`, 原生 2560×1600@240, 推荐 `1600×1000 HiDPI @ 240Hz`, eDP AUX 12-bit) |
+| 无线 / 蓝牙 | MediaTek MT7925 (`WTLWireless 0.15.5`, USB 蓝牙 `0489:e111` on `HS14`) |
+| 声卡控制器 / Codec | `8086:7f50` (class `0x040100`, subsys `17aa:3d73`) / **Realtek ALC287** (`0x10ec0287`) |
 | 触控板 | `ELAN06FA` (`0x04f3:0x327e`) on `I2C1` (`8086:7f4d`)，ACPI `SSDT-TPD0-APIC` (`GSI 0x20`) |
-| 系统 / 驱动 | macOS 26.7.3 Tahoe (`25G342`), Darwin 25.6.0, 1401 / NullMoth `3.4.1` |
+| 系统 / 驱动 | macOS 26.7.3 Tahoe (`25G342`), Darwin 25.6.0, SMBIOS `MacBookPro16,4`, 1401 / NullMoth `3.4.1` |
 
 ---
 
-## 当前验证状态
+## 模块总览与实机验证状态 (`v2.0.0`)
 
 | 模块 | 目录 / 文档 | 状态 | 核心要点 |
 | --- | --- | --- | --- |
-| **扬声器 / 麦克风 / 音量** | [`audio/speaker/`](audio/speaker/) · [`01`](audio/docs/01-speaker-diagnosis.md) · [`02`](audio/docs/02-voodoohda-tuning.md) | ✅ **实机正常** | 真实 Codec 为 **ALC287**（非 ALC257），内置麦走 ALC287 `NID 18`（非 Intel `IntcDMic`）。`VoodooHDA_BL 3.7.0` 严格匹配 `0x7f508086`（不抢 `10de:22eb`），改用 BIOS 引脚 (`LayoutId=0`) + `VolumeChangeFix=true` + `MuteFix=true` + 显式 `Main=100,PCM=80,Mic=75,Monitor=75`。 |
-| **屏幕亮度滑块（12 位）** | [`brightness/`](brightness/) · [`06`](docs/06-brightness-diagnosis.md) | ✅ **实机正常** | CSOT `MNG007DA6-2` 把 DPCD `0x722:0x723` 按 `mod 0x1000`（12 位 `0..4095`）解析，原版 `0..0xFFFF` 与旧 14 位方案都会循环绕回。v3 补丁单调映射到 `[61, 4095]`（x86_64 实测 `6051/6051` 通过）。 |
-| **微信等 App 麦克风权限** | [`docs/07`](docs/07-wechat-tcc-and-keyboard.md) | ✅ **实机正常** | `1401.app` → **`Switch code signing on`**（由 `NMTrust` 接管驱动白名单），恢复 macOS TCC 正常弹窗与隐私列表。 |
-| **`Win ↔ Ctrl` 键位互换** | [`keyboard/`](keyboard/) · [`docs/07`](docs/07-wechat-tcc-and-keyboard.md) | ✅ **实机正常** | `hidutil` + LaunchAgent 互换左右 `Ctrl` 与左右 `Win (Cmd)`，即开即用且登录自动生效。 |
-| **触控板 + `Fn+F10` 开关** | [`trackpad/`](trackpad/) · [`01`](trackpad/docs/01-trackpad-diagnosis.md) · [`02`](trackpad/docs/02-yogasmc-fnf10-fix.md) · [`03`](trackpad/docs/03-best-fit-plan.md) | ✅ **实机正常** | 保留**原生 APIC 中断模式**（125Hz+）。免 Xcode 用 `CommandLineTools` + `MacKernelSDK` 编译修补版 `VoodooI2CHID.kext`（修 `setReport` 吞 `0x03` 字节 Bug + `ELAN06FA` `0x05`/`0x07` + 3× 重试）和 `YogaSMC.kext`（修 EC `0x1b` 误关 + 补发 `0xe3ff8064`），`Fn+F10` 联动正常。 |
-| **Intel ACE/IPC4 DMIC 原型** | [`audio/dmic/`](audio/dmic/) · [`03`](audio/docs/03-windows-dmic-re.md) · [`04`](audio/docs/04-dsp-topology-analysis.md) · [`05`](audio/docs/05-dmic-architecture.md) | 🧪 离线原型 | 已确认本 SKU 内置麦不走 `IntcDMic`；保留 Windows `IntcOED`/`IntcDMic` 逆向工具、按需提取脚本（SHA-256 校验，不入库）及 C11 ACE/IPC4 协议原型（`9/9` 单测通过）。 |
-
-> **小提示（触控板）**：如果某次刚开机触控板没反应、按一次 `Fn+F10` 就恢复，通常是联想 EC 记忆了上一次关闭状态（`0x1b=0`）。保持开启重启即可。
+| **蓝牙修复** | [`bluetooth/`](bluetooth/) · [`REPORT.md`](bluetooth/REPORT.md) | ✅ **实机正常** | 追加苹果原生 `bt-transport-override=0`（消除 `MacBookPro16,4` UART 误判与 `/dev/cu.BLTH` 崩溃死循环），并将 `BtRpaFix.kext` 锁定 `25.0.0..25.99.99`。开机 `Transport: USB`、0 崩溃。 |
+| **专属 USB 定制** | [`usb/`](usb/) · [`UTBMap.kext`](usb/UTBMap.kext/Contents/Info.plist) · [`REPORT.md`](usb/REPORT.md) | ✅ **实机正常** | 替换 `UTBDefault.kext`：`PC02.XHCI` 13/15（恢复 `SS02`–`SS05` USB 3.2）、`PC00.TXHC` 1/15（雷电 4 `SS01`）、`PC00.TDM0` 0 劫持、4 个内置设备全标 `UsbConnector=255`（`USBPortType=2`）。 |
+| **HDMI/DP + USB + 内置音频** | [`hdmi-audio/`](hdmi-audio/) · [`REPORT.md`](hdmi-audio/REPORT.md) | ✅ **实机正常** | 将 `VoodooHDA 3.7.0` 从 OpenCore 静态内嵌 `BL` 版迁移为 `/Library/Extensions` 动态链接 `LE` 版（合入 `legion.patch` OOB 修复）+ `nmxaudio=2`，解除 `IOAudioFamily` 重名冲突，同时恢复 **`NMXAudio`（双 HDMI/DP 8ch 输出）**、**`AppleUSBAudio`** 与内置 **ALC287** 扬声器/麦克风。 |
+| **睡眠防睡死 + `VoodooI2C` 修复** | [`sleep/`](sleep/) · [`voodooi2c-fix/`](sleep/voodooi2c-fix/) | ✅ **实机正常** | 根治 `VoodooI2C 2.9.1` 唤醒自旋锁 Panic（`I2C0` 僵尸驱动 `data.kalloc.16` UAF 破坏 `I2C1` `controllerLock`、`handleInterrupt` 锁重入、`setPowerState` 中断屏蔽时序），`IOPower` 实测 0 僵尸 `I2C0`；配套 `pmset` 禁用 S4 休眠与 DarkWake（严格禁用 `nvrtd3=1`）。 |
+| **RTX 5060 渲染优化** | [`gpu-tuning/`](gpu-tuning/) · [`GPU_VERIFICATION_VERDICT.md`](gpu-tuning/GPU_VERIFICATION_VERDICT.md) | ✅ **实机正常** | `NVMTL_SURF_IMPORT_CACHE=1` + `debug.nvaccel_pageoff_unlocked_wait=1` + `nvrmtgp=1` + 5 份源码补丁（`NVMTLDriver` P1–P7 与 App 异步表面上传消除 Electron 滚动掉帧、Translator 硬件 `OpImageSampleExplicitLod(0.0)` 模糊 3.3× 提速且 HiDPI 0 差异、`NVRM`/`NVRMFB`[原生 12-bit 亮度 v3]/`NVAccel`），实机 `NMTrust` 16/16 放行。 |
+| **屏幕亮度（独立二进制补丁参考）** | [`brightness/`](brightness/) · [`06`](docs/06-brightness-diagnosis.md) | ✅ **实机正常** | CSOT 12-bit `[61, 4095]` 单调映射（若未编译 `gpu-tuning/patches/02-nvrmfb-flip-vramgrant.patch`，可使用本目录独立补丁原版 `NVRMFB.kext`；**新版源码编译 `NVRMFB` 已内置该曲线，切勿重复打补丁**）。 |
+| **触控板 + `Fn+F10` 开关** | [`trackpad/`](trackpad/) · [`03`](trackpad/docs/03-best-fit-plan.md) | ✅ **实机正常** | 原生 APIC 中断（125Hz+），修补版 `VoodooI2CHID.kext`（修 `setReport` 吞字节 Bug）+ `YogaSMC.kext`（`Fn+F10` 开关），搭配新版 `VoodooI2C 2.9.1` 睡眠修复。 |
+| **`Win ↔ Ctrl` & 微信 TCC** | [`keyboard/`](keyboard/) · [`07`](docs/07-wechat-tcc-and-keyboard.md) | ✅ **实机正常** | `hidutil` LaunchAgent 互换键位；`1401` 开启 `Switch code signing on` 恢复完整代码签名与微信等 App 的麦克风 TCC 权限。 |
+| **统一部署与离线急救工具** | [`deploy/`](deploy/) | ✅ **实机验证** | 单事务协调更新 `OCBOOT` / `/Library/GPUBundles/` / `NMTrustList` / `AuxKC`、纯 Bash 的 macOS Recovery 兼容离线恢复脚本 [`recover-plan23.sh`](deploy/recover-plan23.sh) 及 53 项开机自检 [`post-boot-verify.sh`](deploy/post-boot-verify.sh)。 |
+| **旧版内置音频 / DMIC 原型** | [`audio/`](audio/) | 📦 归档参考 | `v1.0.0` 的 `VoodooHDA_BL` 方案（新部署请改用 [`hdmi-audio/`](hdmi-audio/) 的 `LE` 版以兼容 `NMXAudio` 与 USB 音频）及 Intel ACE/IPC4 DMIC 逆向原型。 |
 
 ---
 
-## 快速恢复 / 使用指南
+## Releases 预编译开源 Kext 下载
 
-> 你也可以直接在仓库 **Releases (`v1.0.0`)** 中下载已校验的 3 个开源 BSD 许可 kext 压缩包：`VoodooHDA_BL-3.7.0-alc287.kext.zip`、`VoodooI2CHID-elan06fa-ptp.kext.zip`、`YogaSMC-1.5.3-fnf10.kext.zip`（附 `SHA256SUMS-release.txt`）。
+在仓库 **Releases** 中可直接下载已通过 SHA-256 校验的开源 BSD/MIT 许可 kext（**不含任何闭源或 NullMoth 二进制**）：
 
-### 1. 扬声器 / 麦克风 (`VoodooHDA_BL`)
+- **`v2.0.0`**：
+  - `UTBMap-y7000p-iax10.kext.zip`（专属 USB 端口表，`MacBookPro16,4` + `USBToolBox 1.2.0`）
+  - `VoodooHDA-3.7.0-LE-alc287.kext.zip`（BSD-2-Clause，安装到 `/Library/Extensions/` 并重建 `AuxKC`，同步支持 ALC287 + `NMXAudio` + `AppleUSBAudio`）
+  - `VoodooI2C-2.9.1-wake-fix.kext.zip`（BSD-3-Clause，修复 `I2C0` 僵尸驱动 UAF 唤醒 Panic，含完整 `PlugIns/`）
+  - `SHA256SUMS-v2.0.0.txt`
+- **`v1.0.0`**：`VoodooI2CHID-elan06fa-ptp.kext.zip`、`YogaSMC-1.5.3-fnf10.kext.zip`、`VoodooHDA_BL-3.7.0-alc287.kext.zip`
+
+---
+
+## 快速上手指南
+
+### 1. 蓝牙修复 + 专属 USB 定制 + HDMI/DP 音频 (`VoodooHDA LE`)
 ```bash
-cd audio
-./scripts/install-speaker-efi.sh --dry-run
-sudo ./scripts/install-speaker-efi.sh           # 自动备份 OCBOOT，移除旧 voodoo-layout-id=18，不自动重启
-./scripts/check-audio.sh                        # 重启后只读自检
-```
-回滚：`sudo ./audio/scripts/rollback-speaker-efi.sh`
+# 蓝牙（dry-run 后执行）
+./bluetooth/apply-bt-fix.sh --dry-run
+./bluetooth/apply-bt-fix.sh --apply
 
-### 2. 屏幕亮度 12 位 v3 补丁 (`NVRMFB.kext` 3.4.1)
+# USB 端口表（复制 UTBMap.kext 到 OCBOOT/EFI/OC/Kexts，禁用 UTBDefault.kext）
+python3 ./usb/verify_usb_map.py
+
+# HDMI/DP 音频与内置 ALC287 共存（从源码构建 LE 版或用 Release 压缩包）
+./hdmi-audio/build-voodoohda-le.sh
+./hdmi-audio/apply-hdmi-audio-fix.sh --dry-run
+```
+
+### 2. 防睡死策略 + `VoodooI2C 2.9.1` 唤醒死锁修复
 ```bash
-cd brightness
-make test                                       # 可选：离线 x86_64 汇编执行验证（6051/6051）
-bash install-brightness.sh --dry-run
-sudo bash install-brightness.sh                 # 自动备份 NVRMFB.kext + AuxKC 并校验全部 6 个 com.nullmoth.*
+# 1) 安装修复版 VoodooI2C.kext 到 OCBOOT/EFI/OC/Kexts（支持源码复现构建）
+./sleep/voodooi2c-fix/build-voodooi2c.sh
+./sleep/voodooi2c-fix/apply-voodooi2c-fix.sh --dry-run
+
+# 2) 应用防睡死 pmset 策略（首次验证推荐 no-idle-sleep，确认手动 S3 稳定后可切 balanced）
+sudo ./sleep/apply-sleep-policy.sh --mode no-idle-sleep
+# sudo ./sleep/apply-sleep-policy.sh --mode balanced
 ```
-回滚：`sudo bash ./brightness/rollback-brightness.sh`
 
-> **提醒**：每次 `1401` / NullMoth 升级覆盖 `NVRMFB.kext` 后，需核对 `patch_nvrmfb.py --check` 确认锚点与版本再决定是否重打。
+### 3. 显卡渲染优化 & 完整代码签名
+- 详见 [`gpu-tuning/README.md`](gpu-tuning/README.md)（包含零编译 `nvrm610.conf` / `sysctl` 配置、5 份针对 NullMoth `v3.4.1` 的 `-p1` 源码补丁、以及禁止开启项实测说明）。
+- 更新 `/Library/GPUBundles/` 后务必先重签 `.bundle`，再用 [`deploy/build-nmtrust-list.py`](deploy/build-nmtrust-list.py) 重建 `/Library/Extensions/NMTrustList.kext` 并重建 `AuxiliaryKernelExtensions.kc`，随后即可在 `1401` 中打开 **Switch code signing on** 重启生效。
+- 重启后运行 [`deploy/post-boot-verify.sh`](deploy/post-boot-verify.sh) 一键核对全部 53 项状态。
 
-### 3. 触控板 + `Fn+F10` (`VoodooI2CHID.kext` + `YogaSMC.kext`)
-免 Xcode 直接用 Command Line Tools 源码复现编译：
-```bash
-cd trackpad
-./polling/build_voodooi2chid.sh                 # 产出 trackpad/local-build/out/VoodooI2CHID.kext
-./yogasmc-fix/build_yogasmc.sh                  # 产出 trackpad/local-build/out/YogaSMC.kext
-```
-也可直接从 Release 下载对应 `.kext.zip`，备份 `OCBOOT/EFI/OC` 后替换 `EFI/OC/Kexts/` 下的同名 kext（无需修改 `config.plist`，保留 `VoodooI2C 2.9.1`、`LegionI2CArrowLake 1.1.0`、`SSDT-TPD0-APIC.aml`）。
-
-- 回滚 `YogaSMC`：`./trackpad/yogasmc-fix/rollback-yogasmc.sh --efi <OCBOOT>/EFI/OC`
-- 检查触控板：`./trackpad/polling/check-trackpad.sh`
-
-### 4. `Win ↔ Ctrl` 互换 & 微信 TCC 权限
-```bash
-./keyboard/install-win-ctrl-swap.sh             # 立即生效 + 登录自启
-./keyboard/uninstall-win-ctrl-swap.sh           # 一键恢复默认
-```
-微信无法录音 / 隐私列表为空：打开 `1401.app` → 点击 `Switch code signing on` → 重启（详见 [`docs/07-wechat-tcc-and-keyboard.md`](docs/07-wechat-tcc-and-keyboard.md)）。
-
-### 5. `1401` / `NMXAudio` 兼容性与 DMIC 固件按需提取
-- 详见 [`audio/docs/00-overview-and-1401-compat.md`](audio/docs/00-overview-and-1401-compat.md)
-- 如需在挂载 Windows 盘后校验/提取 Intel OED 固件到本地（已 `.gitignore`）：
-  ```bash
-  ./audio/scripts/extract-dmic-fw.sh --verify-only
-  ```
+### 4. 触控板 + `Fn+F10` / 亮度独立补丁 / `Win ↔ Ctrl`
+- 触控板：`cd trackpad && ./polling/build_voodooi2chid.sh && ./yogasmc-fix/build_yogasmc.sh`
+- 独立亮度补丁（仅用于原版未源码编译的 `NVRMFB.kext`）：`cd brightness && make test && sudo bash install-brightness.sh`
+- `Win ↔ Ctrl` 互换：`./keyboard/install-win-ctrl-swap.sh`
 
 ---
 
 ## 致谢与许可
 
 - 本仓库原创脚本、补丁与文档采用 **MIT License**（见 [LICENSE](LICENSE)）。
-- 感谢开源社区：[VoodooHDA](https://github.com/CloverHackyColor/VoodooHDA) (BSD-2-Clause)、[VoodooI2C / VoodooI2CHID](https://github.com/VoodooI2C/VoodooI2C) (BSD-3-Clause)、[YogaSMC](https://github.com/zhen-zen/YogaSMC) (BSD-3-Clause)、[watchthelight-labs](https://github.com/watchthelight-labs) 以及 `NullMoth` / `1401`。
+- 感谢开源社区：[VoodooHDA](https://github.com/CloverHackyColor/VoodooHDA) (BSD-2-Clause)、[VoodooI2C / VoodooI2CHID](https://github.com/VoodooI2C/VoodooI2C) (BSD-3-Clause)、[YogaSMC](https://github.com/zhen-zen/YogaSMC) (BSD-3-Clause)、[USBToolBox](https://github.com/USBToolBox/kext) (BSD-3-Clause)、[watchthelight-labs](https://github.com/watchthelight-labs) 以及 `NullMoth` / `1401`。
