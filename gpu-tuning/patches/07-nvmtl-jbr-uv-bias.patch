@@ -1,0 +1,241 @@
+diff --git a/plugin/nvmtl_jbr_uv_bias.h b/plugin/nvmtl_jbr_uv_bias.h
+new file mode 100644
+--- /dev/null
++++ b/plugin/nvmtl_jbr_uv_bias.h
+@@ -0,0 +1,198 @@
++/* nvmtl_jbr_uv_bias.h - 修复 JBR Lanai 采样 256x160 A8Unorm 整数纹素边界在 GB206/NVK 向下舍入的孔洞问题。
++ *
++ * 根因：JetBrains JBR (_MTLVertexCache_AddMaskQuad) 对 100% 实心内块只上传 1x1 0xFF 到
++ * (224,128)，并用常量 UV (0.875, 0.800) = (224/256, 128/160) 执行 NEAREST 采样。
++ * 非 2 次幂高度 160 在 GB206 硬件上将 0.80000001f * 160 向下舍入到行 127（空 0x00），
++ * 导致圆角卡片、按钮、选中行出现 16x16 pt 的透明暗块。
++ *
++ * 方案：仅对 JBR 掩码片元着色器中来自 Location 0 输入的 OpImageSampleImplicitLod 坐标加上
++ * (+1e-6f, +1e-6f) 极小偏置（> 3 ULP 且已验证在 H=160/200/300/1000/1080 全部 exact），
++ * 不影响其它应用、纹理平铺坐标 (Location 1) 或描述符布局，也不依赖易随 JBR 更新失效的 FNV 哈希。
++ */
++#ifndef NVMTL_JBR_UV_BIAS_H
++#define NVMTL_JBR_UV_BIAS_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum {
++    JUB_OpName = 5,
++    JUB_OpEntryPoint = 15,
++    JUB_OpTypeFloat = 22,
++    JUB_OpTypeVector = 23,
++    JUB_OpTypePointer = 32,
++    JUB_OpConstant = 43,
++    JUB_OpConstantComposite = 44,
++    JUB_OpFunction = 54,
++    JUB_OpVariable = 59,
++    JUB_OpLoad = 61,
++    JUB_OpDecorate = 71,
++    JUB_OpImageSampleImplicitLod = 87,
++    JUB_OpFAdd = 129,
++};
++
++enum {
++    JUB_MODEL_FRAGMENT = 4,
++    JUB_SC_INPUT = 1,
++    JUB_DEC_LOCATION = 30,
++};
++
++/* IEEE-754 float32: +1.0e-6f (0x358637bd)，大于 GB206 在 H=160 上实测的 3 ULP 舍入误差 */
++#define JUB_EPS_F32_BITS 0x358637bdu
++
++typedef struct {
++    uint32_t *w;
++    size_t n;
++    size_t cap;
++    int oom;
++} jub_out;
++
++static inline void jub_put(jub_out *o, const uint32_t *src, size_t count)
++{
++    if (o->oom || !count) return;
++    if (o->n + count > o->cap) {
++        size_t cap = o->cap ? o->cap : 1024;
++        while (cap < o->n + count) cap *= 2;
++        uint32_t *g = (uint32_t *)realloc(o->w, cap * sizeof(uint32_t));
++        if (!g) { o->oom = 1; return; }
++        o->w = g;
++        o->cap = cap;
++    }
++    memcpy(o->w + o->n, src, count * sizeof(uint32_t));
++    o->n += count;
++}
++
++static inline int jub_is_jbr_mask_name(const uint32_t *words, size_t nwords)
++{
++    char name[32];
++    size_t max_bytes = nwords * 4;
++    if (max_bytes == 0 || max_bytes >= sizeof name) return 0;
++    memcpy(name, words, max_bytes);
++    name[max_bytes] = '\0';
++    return !strcmp(name, "frag_txt_col") ||
++           !strcmp(name, "frag_txt") ||
++           !strcmp(name, "frag_txt_grad") ||
++           !strcmp(name, "frag_txt_lin_grad") ||
++           !strcmp(name, "frag_txt_rad_grad") ||
++           !strcmp(name, "frag_txt_tp") ||
++           !strcmp(name, "frag_txt_xorMode");
++}
++
++static inline uint32_t *nvmtl_jbr_bias_mask_uv(const uint32_t *in, size_t nw, size_t *outw, char *matched, size_t matched_cap)
++{
++    if (outw) *outw = 0;
++    if (matched && matched_cap) matched[0] = '\0';
++    if (!in || nw < 5 || in[0] != 0x07230203u) return NULL;
++    uint32_t bound = in[3];
++    if (bound == 0 || bound > (1u << 22)) return NULL;
++
++    /* Pass 1: 确认单一 Fragment 入口，定位类型、入口函数 ID 与首个 OpFunction */
++    uint32_t ep_id = 0, ep_count = 0, t_float = 0, t_v2f = 0;
++    size_t first_fn = 0;
++    for (size_t i = 5; i < nw;) {
++        uint32_t wc = in[i] >> 16, op = in[i] & 0xffffu;
++        if (!wc || i + wc > nw) return NULL;
++        if (op == JUB_OpEntryPoint) {
++            if (wc < 4 || in[i + 1] != JUB_MODEL_FRAGMENT) return NULL;
++            ep_id = in[i + 2];
++            ep_count++;
++        } else if (op == JUB_OpTypeFloat && wc >= 3 && in[i + 2] == 32 && !t_float) {
++            t_float = in[i + 1];
++        } else if (op == JUB_OpTypeVector && wc >= 4 && t_float && in[i + 2] == t_float && in[i + 3] == 2 && !t_v2f) {
++            t_v2f = in[i + 1];
++        } else if (op == JUB_OpFunction && !first_fn) {
++            first_fn = i;
++        }
++        i += wc;
++    }
++    if (ep_count != 1 || !ep_id || ep_id >= bound || !t_float || !t_v2f || !first_fn) return NULL;
++
++    /* Pass 2: 校验入口函数名是否为 JBR frag_txt*，并标记 Location 0 装饰 */
++    int name_ok = 0;
++    uint8_t *loc0 = (uint8_t *)calloc(bound, 1);
++    uint8_t *ptr_v2f_in = (uint8_t *)calloc(bound, 1);
++    uint8_t *var_loc0 = (uint8_t *)calloc(bound, 1);
++    uint8_t *coord_loc0 = (uint8_t *)calloc(bound, 1);
++    if (!loc0 || !ptr_v2f_in || !var_loc0 || !coord_loc0) {
++        free(loc0); free(ptr_v2f_in); free(var_loc0); free(coord_loc0);
++        return NULL;
++    }
++
++    for (size_t i = 5; i < first_fn;) {
++        uint32_t wc = in[i] >> 16, op = in[i] & 0xffffu;
++        if (op == JUB_OpName && wc >= 3 && in[i + 1] == ep_id) {
++            if (jub_is_jbr_mask_name(in + i + 2, wc - 2)) {
++                name_ok = 1;
++                if (matched && matched_cap) {
++                    size_t nb = (wc - 2) * 4;
++                    if (nb >= matched_cap) nb = matched_cap - 1;
++                    memcpy(matched, in + i + 2, nb);
++                    matched[nb] = '\0';
++                }
++            }
++        } else if (op == JUB_OpDecorate && wc >= 4 && in[i + 2] == JUB_DEC_LOCATION && in[i + 3] == 0 && in[i + 1] < bound) {
++            loc0[in[i + 1]] = 1;
++        } else if (op == JUB_OpTypePointer && wc >= 4 && in[i + 2] == JUB_SC_INPUT && in[i + 3] == t_v2f && in[i + 1] < bound) {
++            ptr_v2f_in[in[i + 1]] = 1;
++        } else if (op == JUB_OpVariable && wc >= 4 && in[i + 3] == JUB_SC_INPUT && in[i + 1] < bound && in[i + 2] < bound) {
++            if (loc0[in[i + 2]] && ptr_v2f_in[in[i + 1]]) var_loc0[in[i + 2]] = 1;
++        }
++        i += wc;
++    }
++    if (!name_ok) goto skip;
++
++    /* Pass 3: 识别由 Location 0 Input vec2 加载并送入 OpImageSampleImplicitLod 的坐标 */
++    uint32_t hits = 0;
++    for (size_t i = first_fn; i < nw;) {
++        uint32_t wc = in[i] >> 16, op = in[i] & 0xffffu;
++        if (op == JUB_OpLoad && wc >= 4 && in[i + 1] == t_v2f && in[i + 2] < bound && in[i + 3] < bound) {
++            if (var_loc0[in[i + 3]]) coord_loc0[in[i + 2]] = 1;
++        } else if (op == JUB_OpImageSampleImplicitLod && wc >= 5 && in[i + 4] < bound) {
++            if (coord_loc0[in[i + 4]]) hits++;
++        }
++        i += wc;
++    }
++    if (!hits) goto skip;
++
++    /* 溢出保护：新 ID = 2 个常量 + hits 个 OpFAdd 结果 */
++    if ((uint64_t)bound + 2u + hits >= (1u << 22)) goto skip;
++
++    /* Pass 4: 生成新模块（在首个 OpFunction 前插入常量，在每次命中采样前插入 OpFAdd） */
++    const uint32_t orig_bound = bound;
++    jub_out out = { 0 };
++    jub_put(&out, in, first_fn);
++    const uint32_t id_eps = bound++;
++    const uint32_t id_bias = bound++;
++    const uint32_t c_eps[4] = { (4u << 16) | JUB_OpConstant, t_float, id_eps, JUB_EPS_F32_BITS };
++    const uint32_t c_bias[5] = { (5u << 16) | JUB_OpConstantComposite, t_v2f, id_bias, id_eps, id_eps };
++    jub_put(&out, c_eps, 4);
++    jub_put(&out, c_bias, 5);
++
++    for (size_t i = first_fn; i < nw;) {
++        uint32_t wc = in[i] >> 16, op = in[i] & 0xffffu;
++        if (op == JUB_OpImageSampleImplicitLod && wc >= 5 && in[i + 4] < orig_bound && coord_loc0[in[i + 4]]) {
++            const uint32_t id_uv = bound++;
++            const uint32_t fadd[5] = { (5u << 16) | JUB_OpFAdd, t_v2f, id_uv, in[i + 4], id_bias };
++            jub_put(&out, fadd, 5);
++            jub_put(&out, in + i, 4);
++            jub_put(&out, &id_uv, 1);
++            if (wc > 5) jub_put(&out, in + i + 5, wc - 5);
++        } else {
++            jub_put(&out, in + i, wc);
++        }
++        i += wc;
++    }
++
++    free(loc0); free(ptr_v2f_in); free(var_loc0); free(coord_loc0);
++    if (out.oom) { free(out.w); return NULL; }
++    out.w[3] = bound;
++    if (outw) *outw = out.n;
++    return out.w;
++
++skip:
++    free(loc0); free(ptr_v2f_in); free(var_loc0); free(coord_loc0);
++    return NULL;
++}
++
++#endif
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -27,6 +27,7 @@
+ #include "nvmtl_dlss.h"
+ #include "nvmtl_tex_upload.h"
+ #include "nvmtl_fetch_copy.h"
++#include "nvmtl_jbr_uv_bias.h"
+ #include "nvmtl_cmd_refusal.h"
+ #include "nvmtl_loss.h"
+ #include "nvmtl_multiview.h"
+@@ -6265,9 +6266,25 @@
+         free(fcopy); nvlog("vk: render pipeline REFUSED - a shader indexes the bindless heap (set 2) and this device has none"); return -1; }
+     nvmtl_spirv_retarget_set(fcopy, fn / 4, 1);
+     size_t fbytes = fn; uint32_t fetch_copy_mask = 0;
++    {   /* 修复 JBR 256x160 A8Unorm 实心内块在 GB206 上整数边界向下舍入产生的透明暗块 */
++        static int jbr_uv_bias_off = -1;
++        if (jbr_uv_bias_off < 0) {
++            const char *e = getenv("NVMTL_NO_JBR_UV_BIAS");
++            jbr_uv_bias_off = (e && *e && *e != '0') ? 1 : 0;
++        }
++        if (!jbr_uv_bias_off) {
++            size_t nw_uv = 0; char jbr_name[32] = "";
++            uint32_t *rw_uv = nvmtl_jbr_bias_mask_uv(fcopy, fbytes / 4, &nw_uv, jbr_name, sizeof jbr_name);
++            if (rw_uv) {
++                free(fcopy); fcopy = rw_uv; fbytes = nw_uv * 4;
++                static int jbr_said;
++                if (jbr_said++ < 16) nvlog("vk: jbr mask uv bias (+1e-6) applied to %s", jbr_name);
++            }
++        }
++    }
+     if (!nvmtl_fbfetch_on() && nvmtl_fetch_copy_on()) {   /* a colour-reading fragment shader: its reads become texel fetches of copies */
+         const uint32_t m = nvmtl_spirv_fetch_mask(fs, fn);
+-        size_t nw2 = 0; uint32_t *rw = m ? nvmtl_spirv_fetch_to_texture(fcopy, fn / 4, &nw2) : NULL;
++        size_t nw2 = 0; uint32_t *rw = m ? nvmtl_spirv_fetch_to_texture(fcopy, fbytes / 4, &nw2) : NULL;
+         if (rw) { free(fcopy); fcopy = rw; fbytes = nw2 * 4; fetch_copy_mask = m;
+                   static int said; if (said++ < 8) nvlog("vk: fragment shader reads colour 0x%x through copies", m); }
+         else if (m) { static int said; if (said++ < 8) nvlog("vk: could not rewrite a colour-reading fragment shader - it keeps the dummy image"); }
