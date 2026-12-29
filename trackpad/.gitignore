@@ -1,0 +1,39 @@
+# Local EFI backups and captured diagnostics (contain SMBIOS serials/UUIDs and kext binaries)
+backups/
+diagnostics/
+
+# Firmware/ACPI binaries and kernel extension bundles
+*.aml
+*.kext
+*.kext/
+*.o
+*.bin
+*.efi
+*.dSYM/
+
+# Build outputs
+build/
+.build/
+dist/
+*.pyc
+__pycache__/
+
+# OS / editor / temporary artifacts
+.DS_Store
+*.orig
+*.bak
+*.swp
+*~
+tmp/
+local-*
+local-build/
+
+# Configs and secrets
+config.plist
+*-config.plist
+*.plist.bak
+.env
+*.pem
+*.key
+*secret*
+*serial*

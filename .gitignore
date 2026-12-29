@@ -1,0 +1,50 @@
+# Strict public-repository ignore rules
+# Never commit proprietary firmware, drivers, Apple/NullMoth binaries, SMBIOS/config.plist,
+# backups, diagnostics, local builds, release staging archives, or secrets.
+
+.release-staging/
+local-firmware/
+local-build/
+backups/
+diagnostics/
+brightness/backup/
+
+*.bin
+*.sys
+*.oec
+*.cat
+*.dll
+*.exe
+*.aml
+*.kc
+*.orig
+*.zip
+*.tar.gz
+*.tgz
+*.dmg
+*.pkg
+
+config.plist
+*-config.plist
+**/current-oc-config.plist
+**/nvram.txt
+**/dmesg-full.txt
+
+# Build artifacts
+dmic/build/
+audio/dmic/build/
+*.o
+dmic_probe
+vhda_msgbuf
+brightness/test_patch
+brightness/blob_v3.bin
+trackpad/yogasmc-fix/test_toggle_logic
+
+# OS & secrets
+.DS_Store
+.env
+*.pem
+*.key
+*.p12
+__pycache__/
+*.pyc

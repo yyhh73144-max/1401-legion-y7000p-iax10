@@ -1,0 +1,39 @@
+--- a/YogaSMC/YogaVPC/IdeaVPC.cpp
++++ b/YogaSMC/YogaVPC/IdeaVPC.cpp
+@@ -794,19 +794,27 @@
+                     time = 1;
+                     break;
+ 
+-                case 5:
+-                    if (!read_ec_data(VPCCMD_R_TOUCHPAD, &result, &retries))
++                case 5: {
++                    // 使用独立局部变量，避免 read_ec_data 失败或复用前序位结果时误改触控板状态
++                    UInt32 tpState = 0;
++                    if (!read_ec_data(VPCCMD_R_TOUCHPAD, &tpState, &retries)) {
+                         AlwaysLog("Failed to read VPCCMD_R_TOUCHPAD %d", retries);
+-                    else
+-                        DebugLog("Fn+F6 touchpad 0x%x %s", result, result ? "on" : "off");
+-                    if (TouchPadEnabledHW == (result != 0)) {
++                        continue;
++                    }
++                    bool enabled = (tpState != 0);
++                    AlwaysLog("VPC bit5 touchpad 0x%x %s (prev=%d, retries=%d)", tpState, enabled ? "on" : "off", TouchPadEnabledHW, retries);
++                    if (TouchPadEnabledHW == enabled) {
+                         DebugLog("Skip duplicate touchpad report");
+                         continue;
+                     }
+-                    TouchPadEnabledHW = (result != 0);
+-                    data = result;
+-                    time = 1;
+-                    break;
++                    TouchPadEnabledHW = enabled;
++                    TouchPadenabled = enabled;
++                    AlwaysLog("Dispatching 0xe3ff8064 enable=%d", TouchPadEnabledHW);
++                    dispatchMessage(kSMC_setDisableTouchpad, &TouchPadEnabledHW);
++                    setProperty("TouchPadEnabled", TouchPadEnabledHW);
++                    data = tpState;
++                    break;
++                }
+ 
+                 case 6: // KEY_SWITCHVIDEOMODE
+                     DebugLog("Fn+F10 mirror");

@@ -1,0 +1,11 @@
+--- a/current-oc-config.plist
++++ b/current-oc-config.plist
+@@ -3244,7 +3244,7 @@
+ 				AAAAAAAAAAAAAAAAAAA=
+ 				</data>
+ 				<key>boot-args</key>
+-				<string>debug=0x100 keepsyms=1 -amfipassbeta revpatch=sbvmm,cpuname nvfb=1 nvaccel=1 nvfbheads=4 nvagdcheads=1 nvrmfbddc=1 nvfbhidpi=1 nvfbdsr=1 -nvkmsnosmooth gfxrst=4 mtkfe=native mtknativeif=1 mtkawdl=1 nvfb10bit=1 nvfbvrr=1 -legioncpunopl</string>
++				<string>debug=0x100 keepsyms=1 -amfipassbeta revpatch=sbvmm,cpuname nvfb=1 nvaccel=1 nvfbheads=4 nvagdcheads=1 nvrmfbddc=1 nvfbhidpi=1 nvfbdsr=1 -nvkmsnosmooth gfxrst=4 mtkfe=native mtknativeif=1 mtkawdl=1 nvfb10bit=1 nvfbvrr=1 -legioncpunopl -vi2c-force-polling</string>
+ 				<key>csr-active-config</key>
+ 				<data>
+ 				QwoAAA==

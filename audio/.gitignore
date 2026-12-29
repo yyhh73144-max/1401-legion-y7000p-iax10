@@ -1,0 +1,65 @@
+# =============================================================================
+# 1401-legion-audio .gitignore
+# Strict policy: NEVER commit proprietary Intel/Realtek firmware or drivers,
+# SMBIOS serials/MLB/UUIDs, EFI backups, raw kernel logs, or secrets.
+# =============================================================================
+
+# Proprietary firmware & Windows driver extracts (re-extracted via scripts/extract-dmic-fw.sh)
+local-firmware/
+*.bin
+*.sys
+*.oec
+*.cat
+*.dll
+*.exe
+*.zip
+*.tar.gz
+*.tgz
+
+# Local EFI / config / kext / AuxKC backups (contain OpenCore config.plist, SMBIOS, or proprietary kexts)
+backups/
+brightness/backup/
+*.kc
+*.orig
+
+# Local runtime diagnostics (may contain SMBIOS serial/MLB/UUID, MAC/IP, full dmesg)
+# Regenerate locally with: scripts/check-audio.sh --save-diagnostics
+diagnostics/
+diagnostics/current-oc-config.plist
+diagnostics/nvram.txt
+diagnostics/dmesg-full.txt
+
+# Build artifacts
+dmic/build/
+*.o
+*.d
+*.a
+dmic_probe
+dmic/dmic_probe
+tools/vhda_msgbuf
+brightness/test_patch
+brightness/blob_v3.bin
+__pycache__/
+*.pyc
+*.pyo
+
+# Temporary files, logs, and macOS metadata
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+.DS_Store
+._*
+
+# Secrets, credentials, and private keys
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+secrets/
+id_rsa*
+id_ed25519*
