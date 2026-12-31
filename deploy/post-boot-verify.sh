@@ -311,10 +311,10 @@ else
 fi
 
 nvmtl_uuid="$(dwarfdump --uuid /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver 2>/dev/null | awk '{print $2; exit}' || true)"
-if [ "$nvmtl_uuid" = "252602A9-9E16-388E-A0CD-E44468AE4F47" ]; then
-  p_pass "Installed NVMTLDriver LC_UUID matches staged Layer-2 build ($nvmtl_uuid)"
+if [ "$nvmtl_uuid" = "E7131288-70B3-3A1B-8DA9-4B90B1DC72C6" ]; then
+  p_pass "Installed NVMTLDriver LC_UUID matches staged v6 build ($nvmtl_uuid)"
 else
-  p_fail "Installed NVMTLDriver LC_UUID=${nvmtl_uuid:-?} (expected 252602A9-9E16-388E-A0CD-E44468AE4F47)"
+  p_fail "Installed NVMTLDriver LC_UUID=${nvmtl_uuid:-?} (expected E7131288-70B3-3A1B-8DA9-4B90B1DC72C6)"
 fi
 
 xlate_uuid="$(dwarfdump --uuid /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib 2>/dev/null | awk '{print $2; exit}' || true)"

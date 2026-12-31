@@ -28,6 +28,7 @@ rm -rf "$BUILD/tranc" "$BUILD/obj" "$STAGED/$NAME.kext"
 mkdir -p "$BUILD/obj"
 rsync -a --exclude '*.xcodeproj' "$SRC_REPO/tranc/" "$BUILD/tranc/"
 patch -s -p0 -d "$BUILD" < "$HERE/patches/legion.patch"
+patch -s -p0 -d "$BUILD" < "$HERE/patches/legion-hybrid-latency.patch"
 
 cd "$BUILD/tranc"
 
@@ -94,33 +95,34 @@ vh.pop("IONameMatch", None)
 vh.pop("IOPCIClassMatch", None)
 vh["CFBundleIdentifier"] = kext_id
 vh["Comment"] = (
-    "VoodooHDA 3.7.0 LE (+legion.patch) for Legion Y7000P IAX10: "
-    "8086:7f50 + ALC287 (10ec:0287, BIOS pins, VolumeChangeFix+MuteFix, links system IOAudioFamily)"
+    "VoodooHDA 3.7.0 LE (+legion.patch +hybrid depop) for Legion Y7000P IAX10: "
+    "8086:7f50 + ALC287 (10ec:0287, BIOS pins, InhibitCache, linear gain + depop EAPD, links system IOAudioFamily)"
 )
 vh["IOPCIMatch"] = pci_match
 vh["IOProbeScore"] = 99000
 vh["AllowMSI"] = True
 vh["Boost"] = 0
 vh["DisableInputMonitor"] = True
-vh["InhibitCache"] = False
+vh["InhibitCache"] = True
 vh["LayoutId"] = 0
 vh["MixerValues"] = {
-    "Main": 100,
-    "Mic": 75,
-    "Monitor": 75,
-    "PCM": 80,
-    "Rec": 85,
+    "Main": 0,
+    "Mic": 0,
+    "Monitor": 0,
+    "PCM": 100,
+    "Rec": 0,
     "Speaker": 0,
     "iGain": 0,
-    "iMix": 85,
+    "iMix": 0,
+    "oGain": 0,
 }
 vh["NodesToPatch"] = []
 vh["Noise"] = 0
 vh["Vectorize"] = True
 vh["VoodooHDAEnableHalfMicVolumeFix"] = False
 vh["VoodooHDAEnableHalfVolumeFix"] = False
-vh["VoodooHDAEnableMuteFix"] = True
-vh["VoodooHDAEnableVolumeChangeFix"] = True
+vh["VoodooHDAEnableMuteFix"] = False
+vh["VoodooHDAEnableVolumeChangeFix"] = False
 vh["VoodooHDAVerboseLevel"] = 2
 
 with open(pl_path, "wb") as f:
