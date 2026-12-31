@@ -1,0 +1,551 @@
+--- a/fb/nvrm-audio-auto.inc
++++ b/fb/nvrm-audio-auto.inc
+@@ -45,9 +45,14 @@
+ void NVRMNVDAFramebuffer::publishDisplayAudioProperties()
+ {
+     NVRMDisplayGate gate;
+-    clearDisplayAudioProperties();
++    if (fInternal || fDpyLost || !fDisplay || fEdidSize < 128 || OSAddAtomic(0, &fStopping)) {
++        clearDisplayAudioProperties();
++        fAudioAttempt = 0;
++        return;
++    }
++    // Keep fAudioValid/fAudioCodec intact across active republishes to avoid spurious connect notifies.
++    ++fAudioGeneration;
+     fAudioAttempt = 0;
+-    if (fInternal || fDpyLost || !fDisplay || fEdidSize < 128 || OSAddAtomic(0, &fStopping)) return;
+     if (!fAudioCall) fAudioCall = nvrmfbCall(audioFire, this);
+     if (!fAudioReady) {
+         OSDictionary *match = IOService::serviceMatching(NMHDA_TOPOLOGY_SERVICE);
+@@ -209,7 +214,10 @@
+         }
+         if (!valid && !error && display.mst) source = "mst-unsupported";
+         bool changed = me->fAudioValid != valid || memcmp(me->fAudioCodec, chosen, 4);
++        // Compare against last notified audio target so unplug->replug to the same pin stays quiet.
++        notify = (me->fAudioLastValid != valid) || (memcmp(me->fAudioLastCodec, chosen, 4) != 0);
+         me->fAudioValid = valid; memcpy(me->fAudioCodec, chosen, 4);
++        me->fAudioLastValid = valid; memcpy(me->fAudioLastCodec, chosen, 4);
+         me->setProperty("NVRMFBDisplayAudioSource", source);
+         me->setProperty("NVRMFBDisplayAudioProbe", topology ? "available" : "unavailable");
+         me->setProperty("NVRMFBDisplayAudioGeneration", generation, 64);
+@@ -217,15 +225,18 @@
+         me->publishDisplayAudioPropertiesNow();
+         if (changed) FBLOG("fb%u dpy 0x%x connector 0x%x audio %s codec %u fg %u pin 0x%x",
+             me->fIndex, me->fDisplay, me->fConnector, source, chosen[0], chosen[1], chosen[2]);
+-        notify = changed;
+-        if (!error && !explicitCodec && !display.mst && strcmp(source, "automatic") != 0 &&
+-            me->fAudioAttempt++ < 6) {
++        if (!error && !explicitCodec && !display.mst && topology &&
++            strcmp(source, "automatic") != 0 && me->fAudioAttempt++ < 6) {
+             uint64_t deadline; clock_interval_to_deadline(300, kMillisecondScale, &deadline);
+             me->scheduleCall(me->fAudioCall, deadline);
+         }
+         OSSafeReleaseNULL(legacy); OSSafeReleaseNULL(overrideObject);
+     }
+     OSSafeReleaseNULL(data);
+-    if (notify) me->notifyConnectionChanged(0);
++    if (notify) {
++        me->fConnectNotifies++;
++        me->setProperty("NVRMConnectNotifies", (unsigned long long)me->fConnectNotifies, 32);
++        me->notifyConnectionChanged(0);
++    }
+ }
+ #pragma clang diagnostic pop
+--- a/fb/nvrm-fb.cpp
++++ b/fb/nvrm-fb.cpp
+@@ -67,11 +67,28 @@
+ };
+ class NVRMDisplayGate {
+     IORecursiveLock *lock;
++    bool held;
+ public:
+-    NVRMDisplayGate() : lock(startLock()) { if (lock) IORecursiveLockLock(lock); }
+-    ~NVRMDisplayGate() { if (lock) IORecursiveLockUnlock(lock); }
++    NVRMDisplayGate() : lock(startLock()), held(false) { if (lock) { IORecursiveLockLock(lock); held = true; } }
++    ~NVRMDisplayGate() { if (lock && held) IORecursiveLockUnlock(lock); }
+     bool valid() const { return lock != nullptr; }
++    void unlock() { if (lock && held) { held = false; IORecursiveLockUnlock(lock); } }
++    void relock() { if (lock && !held) { IORecursiveLockLock(lock); held = true; } }
+ };
++// 追踪 GPU 待机状态与正在锁外执行 BAR1 清零的 vramGrant 数量，供待机与驱动停止前排空。
++// 注意：gGpuStandby 仅在 NVRMGpuPower(0)/(2) 置位、NVRMGpuPower(1) 清零；不复用 fHeadSlept（显示器 DPMS 熄屏时 GPU 仍在线）。
++static volatile SInt32 gGpuStandby = 0;
++static volatile SInt32 gVramZeroInFlight = 0;
++static volatile SInt64 gVramReleaseGen = 0;
++static void nvrmDrainVramZeroers()
++{
++    for (int i = 0; i < 500 && OSAddAtomic(0, &gVramZeroInFlight) > 0; i++) IOSleep(1);
++    const SInt32 rem = OSAddAtomic(0, &gVramZeroInFlight);
++    if (rem > 0) {
++        IOLog("NVRM-fb: nvrmDrainVramZeroers timed out with %d zeroer(s) still in flight\n", (int)rem);
++        kprintf("NVRM-fb: nvrmDrainVramZeroers timed out with %d zeroer(s) still in flight\n", (int)rem);
++    }
++}
+ // The display gate with a deadline, for entry points a WindowServer thread sits in (mode changes). The recursive lock is shared by
+ // every framebuffer and held across slow work (start-up enumeration, hot-plug relights, flip waits); an unbounded wait here
+ // was a WindowServer watchdog kill after two minutes. A timeout fails the call and says who is waiting.
+@@ -623,8 +640,11 @@
+     bool fStandby = false;      // pre-started offline fb1 for MXDS=2 live external hot-plug (nvfbstandby=1)
+     bool fStandbyBindPending = false;
+     bool fBootScreenInMem = false;
++    bool fHeadActive = false;
+     uint32_t fHotplugUnplugs = 0;
+     uint32_t fHotplugReplugs = 0;
++    uint32_t fModeSwitchSkipped = 0;
++    uint32_t fConnectNotifies = 0;
+     uint32_t fStandbyHpdCount = 0;
+     uint32_t fStandbyBindTries = 0;
+     uint8_t fStandbyPubReg = 0xff, fStandbyPubFired = 0xff, fStandbyPubOwed = 0xff;
+@@ -747,6 +767,8 @@
+     unsigned fAudioAttempt = 0;
+     bool fAudioValid = false;
+     uint8_t fAudioCodec[4] = {};
++    bool fAudioLastValid = false;
++    uint8_t fAudioLastCodec[4] = {};
+     thread_call_t fConnectNotify = nullptr;
+     void notifyConnectionChanged(unsigned delayMs);
+     static void connectNotifyFire(thread_call_param_t p0, thread_call_param_t);
+@@ -772,6 +794,9 @@
+     NVFlipEntry fFlipCache[16] = {};
+     IOSimpleLock *fFlipCacheLock = nullptr;
+     unsigned    fFlipCacheN = 0, fFlipCount = 0, fFlipRejects = 0, fFlipEvict = 0;
++    SInt64      fFlipPruneGen = 0;
++    struct NvKmsKapiRequestedModeSetConfig *fFlipCfg = nullptr;
++    struct NvKmsKapiModeSetReplyConfig     *fFlipRep = nullptr;
+     struct NvKmsKapiSurface *fFrontSurf = nullptr;
+     static inline volatile SInt32 sFlipLatched[8] = {};
+     bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool pure = false, UInt64 cookie = 0);
+@@ -1892,6 +1917,7 @@
+     fHidden = false;
+     fEdidSize = 0;
+     fModeSet = false;
++    fHeadActive = false;
+     fCurId = kModeId;
+     nvrmfbStandbyFillDefaultTimings(&fMode.timings);
+     fKmsMode = fMode;
+@@ -2551,14 +2577,21 @@
+             if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
+         }
+     }
+-    for (unsigned i = 0; i < sizeof gFBs / sizeof gFBs[0]; ++i)
+-        if (gFBs[i] && !gFBs[i]->fDpyLost && !gFBs[i]->fStandbyBindPending) gFBs[i]->publishDisplayAudioProperties();
++    for (unsigned i = 0; i < sizeof gFBs / sizeof gFBs[0]; ++i) {
++        NVRMNVDAFramebuffer *fb = gFBs[i];
++        if (!fb || fb->fDpyLost || fb->fStandbyBindPending) continue;
++        bool queuedRelight = false;
++        for (unsigned r = 0; r < nrelight; ++r) if (relight[r] == fb) { queuedRelight = true; break; }
++        if (!queuedRelight) fb->publishDisplayAudioProperties();
++    }
+     if (sl) IORecursiveLockUnlock(sl);
+     IOFree(dd, sizeof *dd);
+     for (unsigned f = 0; f < nnotify; f++) {
+         if (!OSAddAtomic(0, &notify[f]->fStopping) && !notify[f]->fInternal &&
+             !notify[f]->fHeadSlept && notify[f]->fOwnsHead && notify[f]->fDisplay)
+             (void)notify[f]->headOff();
++        notify[f]->fConnectNotifies++;
++        notify[f]->setProperty("NVRMConnectNotifies", (unsigned long long)notify[f]->fConnectNotifies, 32);
+         notify[f]->notifyConnectionChanged(500);
+         notify[f]->release();
+     }
+@@ -2567,7 +2600,8 @@
+         const bool bindNew = relightBind[f];
+         if (bindNew && fb->fHeadSlept) fb->setStandbyState("bind-fail-slept");
+         // NVKMS only forces head shutdown/retrain for DP; HDMI needs bActive FALSE->TRUE so SCDC/FRL re-arms.
+-        if (!bindNew && relightReset[f] && !OSAddAtomic(0, &fb->fStopping) && !fb->fHeadSlept)
++        // Skip duplicate headOff() when unplug already deactivated the head.
++        if (!bindNew && relightReset[f] && fb->fHeadActive && !OSAddAtomic(0, &fb->fStopping) && !fb->fHeadSlept)
+             (void)fb->headOff();
+         bool ok = !OSAddAtomic(0, &fb->fStopping) && !fb->fHeadSlept && (bindNew ? fb->finishStandbyBind() : fb->reflip());
+         if (!bindNew) {
+@@ -2604,6 +2638,8 @@
+                 FBLOG("fb%u: reconnect has no readable EDID -- display-audio properties stay cleared", fb->fIndex);
+             }
+             fb->fRelightAudioValid = false;
++            fb->fConnectNotifies++;
++            fb->setProperty("NVRMConnectNotifies", (unsigned long long)fb->fConnectNotifies, 32);
+             fb->notifyConnectionChanged(500);
+         }
+         fb->release();
+@@ -3017,7 +3053,7 @@
+         lr->flags.dstXYChanged = lr->flags.dstWHChanged = NV_TRUE;
+     NvBool ok = submitConfig(cfg, rep, NV_TRUE);
+     fReflipRc = ok ? (int)rep->flipResult : -1;
+-    if (ok) { fModeSet = true; fHwVblTries = 0; }
++    if (ok) { fModeSet = true; fHeadActive = true; fHwVblTries = 0; }
+     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
+     return ok ? true : false;
+ }
+@@ -3524,15 +3560,23 @@
+               me->fHwVblCb ? "REGISTERED" : hwVblRetryDue(me->fHwVblTries, kHwVblRetryTicks) ? "REFUSED by NVKMS - timer stays, trying again" : "REFUSED by NVKMS - timer stays",
+               (int)sFlipLatched[me->fHead], me->fModeSetTicks, me->fHwVblTries);
+     }
++    bool hwLive = false;
+     {   uint64_t nowv = 0; clock_get_uptime(&nowv); const uint64_t per = me->vblPeriodAbs();
+-        const bool hwLive = me->fHwVblLast && nowv - me->fHwVblLast < 2 * per;
++        hwLive = me->fHwVblCb != nullptr && me->fHwVblLast && nowv - me->fHwVblLast < 2 * per;
+         if (!hwLive && me->fVbl.proc) { me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++; } }
+     uint64_t period = 0, now = 0;
+-    period = me->vblPeriodAbs();
++    // 硬件 vblank 正常活跃时将兜底看门狗退避到 50 ms（20 Hz），避免 240 Hz 空唤醒。
++    if (hwLive) {
++        nanoseconds_to_absolutetime(50ULL * 1000000ULL, &period);
++    } else {
++        period = me->vblPeriodAbs();
++    }
+     clock_get_uptime(&now);
+-    if (me->fVblNext == 0) me->fVblNext = now;
+-    me->fVblNext += period;
+-    if (me->fVblNext <= now) me->fVblNext = now + period;
++    if (hwLive || me->fVblNext == 0) me->fVblNext = now + period;
++    else {
++        me->fVblNext += period;
++        if (me->fVblNext <= now) me->fVblNext = now + period;
++    }
+     me->scheduleCall(me->fVblTimer, me->fVblNext);
+ }
+ bool NVRMNVDAFramebuffer::setHeadActive(bool active)
+@@ -3563,6 +3607,7 @@
+     }
+     NvBool ok = submitConfig(cfg, rep, NV_TRUE);
+     int rc = (int)rep->flipResult;
++    if (ok) fHeadActive = active;
+     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
+     FBLOG("HEAD PROBE: setHeadActive(%u) on head %u -> ok %u rc %d", (unsigned)active, fHead, (unsigned)ok, rc);
+     return ok ? true : false;
+@@ -3650,6 +3695,7 @@
+     }
+     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
+     fModeSet = ok;
++    if (ok) fHeadActive = true;
+     fCurShownKnown = false;   // the mode set named no cursor
+     publishFlipWait();
+     fHwVblTries = 0;
+@@ -3870,6 +3916,9 @@
+         fStopping = 1;
+         IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+     }
++    // 经由 NVRMDisplayGate 屏障后再排空：保证已在 vramGrant 中但尚未递增 gVramZeroInFlight 的线程先完成或退出。
++    { NVRMDisplayGate gate; }
++    nvrmDrainVramZeroers();
+     if (fHwVblCb && fKms && fDev) {
+         fKms->unregisterVblankIntrCallback(fDev, fHead, fHwVblCb); fHwVblCb = nullptr;
+     }
+@@ -3934,10 +3983,17 @@
+             caps = edpBacklightCaps(cap[0], cap[1]);
+             FBLOG("fb%u: no NVKMS backlight; eDP DPCD 0x701=0x%02x 0x702=0x%02x -> AUX brightness %s", fIndex, cap[0], cap[1], caps.auxSet ? "supported" : "not offered by the panel");
+             if (caps.auxSet) {
++                // CSOT MNG007DA6-2 (EDID 0e77:1659) 将 DPCD 0x722:0x723 按 12-bit (0..4095) 解释，原生合入 v3 曲线。
++                if (caps.twoBytes && fEdidSize >= 12 &&
++                    fEdid[8] == 0x0eu && fEdid[9] == 0x77u && fEdid[10] == 0x59u && fEdid[11] == 0x16u) {
++                    caps.twelveBit = true;
++                    FBLOG("fb%u: CSOT 0e77:1659 eDP panel detected -> 12-bit AUX brightness curve (61..4095)", fIndex);
++                }
+                 unsigned char msb = 0, lsb = 0;
+                 if (nvrmDpAux(rm, fGpuId, (unsigned)fDisplay, false, kEdpBacklightMsb, &msb, 1) == kIOReturnSuccess) {
+                     if (caps.twoBytes) (void)nvrmDpAux(rm, fGpuId, (unsigned)fDisplay, false, kEdpBacklightLsb, &lsb, 1);
+-                    const unsigned raw = caps.twoBytes ? ((unsigned)msb << 8 | lsb) : msb, full = caps.twoBytes ? 0xFFFFu : 0xFFu;
++                    const unsigned raw = caps.twoBytes ? ((unsigned)msb << 8 | lsb) : msb;
++                    const unsigned full = caps.twelveBit ? 0x0FFFu : (caps.twoBytes ? 0xFFFFu : 0xFFu);
+                     level = raw >= full ? 100 : (raw * 100 + full / 2) / full;
+                 } else level = 100;
+                 viaAux = true; r = kIOReturnSuccess;
+@@ -3970,6 +4026,8 @@
+ 
+ void NVRMNVDAFramebuffer::free()
+ {
++    if (fFlipCfg) { IOFree(fFlipCfg, sizeof *fFlipCfg); fFlipCfg = nullptr; }
++    if (fFlipRep) { IOFree(fFlipRep, sizeof *fFlipRep); fFlipRep = nullptr; }
+     if (fFlipCacheLock) { IOSimpleLockFree(fFlipCacheLock); fFlipCacheLock = nullptr; }
+     if (fCurStateLock) { IOSimpleLockFree(fCurStateLock); fCurStateLock = nullptr; }
+     fConsKva = nullptr; OSSafeReleaseNULL(fConsMap); OSSafeReleaseNULL(fConsMem);
+@@ -4052,6 +4110,8 @@
+     // that this connection is new. It has to happen after the mode set -- WindowServer re-probes a framebuffer that
+     // has a mode, and firing it earlier leaves the display undetected -- so it is a delayed call.
+     if (ok && fHotplugBorn && !fConnectFired) {
++        fConnectNotifies++;
++        setProperty("NVRMConnectNotifies", (unsigned long long)fConnectNotifies, 32);
+         notifyConnectionChanged(1500);
+         FBLOG("fb%u: connect interrupt scheduled (1.5 s after the mode set)", fIndex);
+     }
+@@ -4453,8 +4513,10 @@
+     }
+     const bool ten = fHdrWant || gTenBit;
+     if (fModeSet && fW == w && fH == h && fPitch == pitch && fCurTransform == transform &&
+-        fHdrActive == fHdrWant && fScan30 == ten && memcmp(&fMode, &m, sizeof m) == 0) {
++        fHdrActive == fHdrWant && fScan30 == ten && nvrmfbSameSignalTimings(fMode.timings, m.timings)) {
+         fCurId = id;
++        fModeSwitchSkipped++;
++        setProperty("NVRMModeSwitchSkipped", (unsigned long long)fModeSwitchSkipped, 32);
+         return kIOReturnSuccess;
+     }
+     struct NvKmsKapiCreateSurfaceParams sp = {};
+@@ -4467,7 +4529,7 @@
+     if (!ns) { fHdrActive = hdrBefore; FBLOG("switchMode 0x%x: createSurface %ux%u pitch %u FAILED", (unsigned)id, w, h, pitch); return kIOReturnNoMemory; }
+     struct NvKmsKapiRequestedModeSetConfig *cfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
+     struct NvKmsKapiModeSetReplyConfig *rep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
+-    if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); fKms->destroySurface(fDev, ns); return kIOReturnNoMemory; }
++    if (!cfg || !rep) { fHdrActive = hdrBefore; if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); fKms->destroySurface(fDev, ns); return kIOReturnNoMemory; }
+     NvBool ok = NV_FALSE;
+     // Default ON: carry NVAccel's live front surface across same-size mode switches instead of exposing stale fMem.
+     UInt32 keepArg = 1; PE_parse_boot_argn("nvfbkeepfront", &keepArg, sizeof keepArg);
+@@ -4513,7 +4575,7 @@
+     struct NvKmsKapiSurface *old = fSurf;
+     fScan30 = ten;
+     fSurf = ns; fFrontSurf = shown; fMode = m; fW = w; fH = h; fPitch = pitch;
+-    fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible; fCurId = id; fModeSet = true; fModeSwitches++;
++    fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible; fCurId = id; fModeSet = true; fHeadActive = true; fModeSwitches++;
+     fCurShownKnown = false;   // the mode set named no cursor
+     publishFlipWait();
+     fHwVblTries = 0;   // a new mode gets its own hardware-vblank tries (fModeSet stays set, so vblFire would not reset them)
+@@ -4781,7 +4843,7 @@
+     if (!ok) { if (!fSubmissionFaulted) fKms->destroySurface(fDev, ns); return kIOReturnUnsupportedMode; }
+     struct NvKmsKapiSurface *old = fSurf;
+     fSurf = ns; fFrontSurf = ns; fSurActive = true; fMode = fSur[0].mode; fW = w; fH = h; fPitch = pitch;
+-    fRasterW = w; fRasterH = h; fCurId = id; fModeSet = true; fModeSwitches++; fCurShownKnown = false;
++    fRasterW = w; fRasterH = h; fCurId = id; fModeSet = true; fHeadActive = true; fModeSwitches++; fCurShownKnown = false;
+     publishFlipWait(); fHwVblTries = 0; fCurTransform = 0;
+     if (old && old != ns) fKms->destroySurface(fDev, old);
+     return kIOReturnSuccess;
+@@ -5319,10 +5381,15 @@
+ 
+ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
+ {
++    // zeroGuard 声明在 gate 之前：返回时先释放 NVRMDisplayGate，最后递减 gVramZeroInFlight，确保排空返回时本函数已完全退出。
++    struct VramZeroGuard {
++        bool active = false;
++        ~VramZeroGuard() { if (active) OSDecrementAtomic(&gVramZeroInFlight); }
++    } zeroGuard;
+     NVRMDisplayGate gate; if (!gate.valid()) return false;
+     nvrmfbInstallSysctl();
+     r->phys = 0; r->kva = nullptr; r->handle = nullptr; r->actualSize = 0; r->mappedTotal = 0;
+-    if (!fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
++    if (OSAddAtomic(0, &fStopping) || OSAddAtomic(0, &gGpuStandby) || !fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
+     NvU64 want = (r->size + 0xFFFFull) & ~0xFFFFull;
+     if (!want) return false;
+     if (fBarLen && fBarLen <= (512ull << 20)) want = nvrmVramSizeClass(want);   // few hole sizes in a small window (see nvrm-vram-class.h)
+@@ -5465,17 +5532,37 @@
+         return false;
+     }
+ 
++    // 解锁前再次确认驱动未停止且 GPU 未进入待机；gVramZeroInFlight 持续保持至 relock 及收尾/发布完成，
++    // 彻底杜绝 suspend/stop 在 relock 或 cleanup 窗口并发释放资源（排空方不在锁内等待，无死锁环）。
++    if (OSAddAtomic(0, &fStopping) || OSAddAtomic(0, &gGpuStandby) || !fKms || !fDev) {
++        if (fKms && fDev) {
++            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
++            fKms->freeMemory(fDev, mem);
++        }
++        if (fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
++        OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
++        return false;
++    }
++    OSIncrementAtomic(&gVramZeroInFlight);
++    zeroGuard.active = true;
++    gate.unlock();
+     nvu_zero_wide(kva, (size_t)want);
+     volatile NvU64 *q = (volatile NvU64 *)kva;
+     q[0] = 0x5A5AA5A5C0FFEE01ull;
+     NvU64 back = q[0];
+     q[0] = 0;
+-    if (back != 0x5A5AA5A5C0FFEE01ull) {
+-        FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
+-              "the aperture is not live; refusing to hand this out",
+-              (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
+-        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+-        fKms->freeMemory(fDev, mem);
++    gate.relock();
++
++    if (back != 0x5A5AA5A5C0FFEE01ull || OSAddAtomic(0, &fStopping) || OSAddAtomic(0, &gGpuStandby) || !fKms || !fDev) {
++        if (back != 0x5A5AA5A5C0FFEE01ull)
++            FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
++                  "the aperture is not live; refusing to hand this out",
++                  (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
++        if (fKms && fDev) {
++            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
++            fKms->freeMemory(fDev, mem);
++        }
++        if (fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
+         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+         return false;
+     }
+@@ -5483,10 +5570,12 @@
+     const UInt64 allocationCookie = gAllocations.insert(mem, want);
+     if (!allocationCookie) {
+         fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+-        fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes); return false;
++        fKms->freeMemory(fDev, mem);
++        if (fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
++        OSAddAtomic64(-(SInt64)want, &gVramMappedBytes); return false;
+     }
+     r->allocationCookie = allocationCookie;
+-    advanceFlipEpoch();   // before the caller can see this memory, so it can never match an entry made for a freed one
++    // gAllocations 已通过单调 64-bit cookie 杜绝地址复用混淆，无需再用全局 gFlipEpoch 冲刷所有活跃交换链缓存。
+     r->handle = mem; r->kva = kva; r->phys = (unsigned long long)phys;
+     r->actualSize = (unsigned long long)want;
+     r->mappedTotal = (unsigned long long)(before + (SInt64)want);
+@@ -5505,7 +5594,7 @@
+     struct NvKmsKapiMemory *mem = (struct NvKmsKapiMemory *)r->handle;
+     if (!mem || !fKms || !fDev) return false;
+     if (!gAllocations.remove(mem, r->allocationCookie)) return false;
+-    advanceFlipEpoch();   // every cached surface made before this free stops matching (see gFlipEpoch)
++    OSAddAtomic64(1, &gVramReleaseGen);   // 仅标记有释放发生，由各 framebuffer 在自身 flip 路径按 cookie 惰性回收死槽
+     if (r->kva) fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, r->kva);
+     fKms->freeMemory(fDev, mem);
+     if (fBar1Base && r->phys >= fBar1Base && r->actualSize) nvrmHolesRemove(&gVramHoles, r->phys - fBar1Base, r->actualSize);
+@@ -5523,12 +5612,27 @@
+     if (functionName && functionName->isEqualTo("NVRMGpuPower")) {   // from NVRM: 0 standby, 1 resumed, 2 lost
+         const uintptr_t st = (uintptr_t)param1;
+         if (st == 0) {
+-            if (fModeSet && fSurf) fHeadSlept = true;   // nvKmsSuspend shuts every head down
+-            fSysSlept = true;                            // the next power-on is a system wake (familyDidWake)
++            {
++                NVRMDisplayGate gate;
++                OSCompareAndSwap(0, 1, &gGpuStandby);
++                if (fModeSet && fSurf) fHeadSlept = true;   // nvKmsSuspend shuts every head down
++                fHeadActive = false;
++                fSysSlept = true;                            // the next power-on is a system wake (familyDidWake)
++            }
++            nvrmDrainVramZeroers();
+             FBLOG("GPU going to standby: head %u off with it", fHead);
+         } else if (st == 1) {
++            {
++                NVRMDisplayGate gate;
++                OSCompareAndSwap(1, 0, &gGpuStandby);
++            }
+             if (fGpuWake) scheduleCall(fGpuWake, 0);
+         } else {
++            {
++                NVRMDisplayGate gate;
++                OSCompareAndSwap(0, 1, &gGpuStandby);
++            }
++            nvrmDrainVramZeroers();
+             FBLOG("GPU lost on wake: head %u stays dark (restart needed)", fHead);
+         }
+         return kIOReturnSuccess;
+@@ -5624,32 +5728,25 @@
+         return false;
+     }
+     struct NvKmsKapiSurface *surf = mem ? nullptr : fSurf;
+-    // Sampled before the lookup and stored with a new entry: an entry made across a grant/release keeps the older epoch
+-    // and so can never look current. Flips on one framebuffer come from its own display pipe; no other one reads this cache.
+-    const UInt64 epoch = readFlipEpoch();
+-    const bool cacheable = mem && epoch != (UInt64)kFlipEpochLimit;
+-    if (cacheable) {
++    // 64-bit 单调 cookie 已唯一标识每次 vramGrant 且上方已验证 gAllocations.size(mem, cookie) 仍存活，
++    // 按 (cookie, mem, pitch, w, h) 命中即可避免其它进程建/删 IOSurface 反复击穿交换链缓存。
++    if (mem) {
+         IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
+-        // The epoch is part of the match. The key is the NvKmsKapiMemory pointer, which a buffer allocated after a free
+-        // can reuse at the same address; matching an entry recorded in an older epoch would scan out its stale surface
+-        // over the reallocated memory, which strobes the panel black every other frame after a refresh or resolution
+-        // change. Requiring the current epoch makes a reused address always take a fresh surface.
+-        for (unsigned i = 0; i < fFlipCacheN; i++)
+-            if (fFlipCache[i].epoch == epoch && fFlipCache[i].cookie == cookie && fFlipCache[i].mem == mem &&
++        for (unsigned i = 0; i < fFlipCacheN; i++)
++            if (fFlipCache[i].surf && fFlipCache[i].cookie == cookie && fFlipCache[i].mem == mem &&
+                 fFlipCache[i].pitch == pitch && fFlipCache[i].w == w && fFlipCache[i].h == h) { surf = fFlipCache[i].surf; break; }
+         IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+     }
+     if (!surf) {
+-        // Prior accepted submissions complete before returning; no non-front cache entry is in flight.
+         unsigned slot = 16;
+         for (unsigned i = 0; i < 16; ++i) if (!fFlipCache[i].surf) { slot = i; break; }
+         if (slot == 16) for (unsigned i = 0; i < 16; ++i)
++            if (fFlipCache[i].surf != fFrontSurf && !gAllocations.size(fFlipCache[i].mem, fFlipCache[i].cookie)) { slot = i; break; }
++        if (slot == 16) for (unsigned i = 0; i < 16; ++i)
+             if (fFlipCache[i].surf != fFrontSurf) { slot = i; break; }
+-        if (slot == 16 || !cacheable) return false;
++        if (slot == 16) return false;
+         NVFlipEntry &entry = fFlipCache[slot];
+         if (entry.surf) {
+-            // Until the latest flip has landed, the panel may still be scanning the front before it, which is one of
+-            // these non-front slots. A late flip costs this present (the caller keeps the frame); a stuck one faults.
+             const int prior = priorFlipState();
+             if (prior != kPriorDone) {
+                 if (prior == kPriorStuck) {
+@@ -5671,15 +5768,42 @@
+         sp.width = w; sp.height = h; sp.format = NvKmsSurfaceMemoryFormatX8R8G8B8;
+         surf = fKms->createSurface(fDev, &sp);
+         if (!surf) { fKms->freeMemory(fDev, pin); return false; }
+-        entry.mem = mem; entry.surf = surf; entry.pin = pin; entry.cookie = cookie; entry.epoch = epoch;
++        entry.mem = mem; entry.surf = surf; entry.pin = pin; entry.cookie = cookie; entry.epoch = 0;
+         entry.w = w; entry.h = h; entry.pitch = pitch;
+         if (slot >= fFlipCacheN) fFlipCacheN = slot + 1;
+     }
+-    struct NvKmsKapiRequestedModeSetConfig *cfg =
+-        (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
+-    struct NvKmsKapiModeSetReplyConfig *rep =
+-        (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
+-    if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); return false; }
++    // 当有释放发生时，在 submitConfig 前惰性回收本 framebuffer 已被释放的非前台死槽；
++    // 若死槽仍是当前前台 fFrontSurf（或本次 surf），不推进 fFlipPruneGen，等下一帧切换前台后立即回收其 pin。
++    const SInt64 relGen = OSAddAtomic64(0, &gVramReleaseGen);
++    if (relGen != fFlipPruneGen) {
++        bool anyDead = false;
++        bool hasDeferredDead = false;
++        for (unsigned i = 0; i < fFlipCacheN; i++) {
++            NVFlipEntry &e = fFlipCache[i];
++            if (!e.surf || gAllocations.size(e.mem, e.cookie)) continue;
++            if (e.surf == fFrontSurf || e.surf == surf) hasDeferredDead = true;
++            else anyDead = true;
++        }
++        if (!anyDead) {
++            if (!hasDeferredDead) fFlipPruneGen = relGen;
++        } else if (priorFlipState() == kPriorDone) {
++            for (unsigned i = 0; i < fFlipCacheN; i++) {
++                NVFlipEntry &e = fFlipCache[i];
++                if (e.surf && e.surf != fFrontSurf && e.surf != surf && !gAllocations.size(e.mem, e.cookie)) {
++                    fKms->destroySurface(fDev, e.surf);
++                    if (e.pin) fKms->freeMemory(fDev, e.pin);
++                    e = {};
++                }
++            }
++            if (!hasDeferredDead) fFlipPruneGen = relGen;
++        }
++    }
++    // 复用每 framebuffer 预分配的 16,904 B cfg + 136 B rep（NVRMDisplayGate 已串行化），消除 240Hz 大块堆分配/释放。
++    if (!fFlipCfg) fFlipCfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *fFlipCfg);
++    if (!fFlipRep) fFlipRep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *fFlipRep);
++    struct NvKmsKapiRequestedModeSetConfig *cfg = fFlipCfg;
++    struct NvKmsKapiModeSetReplyConfig *rep = fFlipRep;
++    if (!cfg || !rep) return false;
+     nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
+     cfg->headsMask = 1u << fHead;
+     struct NvKmsKapiHeadRequestedConfig *hr = &cfg->headRequestedConfig[fHead];
+@@ -5711,7 +5835,6 @@
+     // IN_PROGRESS on a refusal is the previous flip still on its way (submitConfig's late path, or NVKMS's own answer
+     // to a flip over an outstanding one): the caller keeps its frame and presents the next.
+     int rc = ok ? (int)rep->flipResult : rep->flipResult == NV_KMS_FLIP_RESULT_IN_PROGRESS ? (int)NV_KMS_FLIP_RESULT_IN_PROGRESS : -1;
+-    IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
+     if (rcOut) *rcOut = rc;
+     const bool accepted = ok && rc == NV_KMS_FLIP_RESULT_SUCCESS;
+     if (accepted) fFrontSurf = surf;
+@@ -5992,6 +6115,7 @@
+     hr->modeSetConfig.numDisplays = 0;
+     hr->flags.activeChanged = hr->flags.displaysChanged = NV_TRUE;
+     NvBool ok = submitConfig(cfg, rep, NV_TRUE);
++    if (ok) fHeadActive = false;
+     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
+     return ok ? true : false;
+ }
+--- a/fb/nvrmfb_standby.h
++++ b/fb/nvrmfb_standby.h
+@@ -65,4 +65,19 @@
+     t->flags.vSyncPos = 1u;
+ }
+ 
++// Compare active video signal timings only, ignoring mode name/mm metadata and 1 mHz rounding.
++template <typename Timings>
++static inline bool nvrmfbSameSignalTimings(const Timings &a, const Timings &b)
++{
++    return a.pixelClockHz == b.pixelClockHz &&
++           a.hVisible == b.hVisible && a.hSyncStart == b.hSyncStart &&
++           a.hSyncEnd == b.hSyncEnd && a.hTotal == b.hTotal &&
++           a.vVisible == b.vVisible && a.vSyncStart == b.vSyncStart &&
++           a.vSyncEnd == b.vSyncEnd && a.vTotal == b.vTotal &&
++           a.flags.interlaced == b.flags.interlaced &&
++           a.flags.doubleScan == b.flags.doubleScan &&
++           a.flags.hSyncPos == b.flags.hSyncPos &&
++           a.flags.vSyncPos == b.flags.vSyncPos;
++}
++
+ #endif /* NVRMFB_STANDBY_H */

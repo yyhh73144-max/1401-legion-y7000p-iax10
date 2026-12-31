@@ -65,4 +65,19 @@ static inline void nvrmfbStandbyFillDefaultTimings(Timings *t)
     t->flags.vSyncPos = 1u;
 }
 
+// Compare active video signal timings only, ignoring mode name/mm metadata and 1 mHz rounding.
+template <typename Timings>
+static inline bool nvrmfbSameSignalTimings(const Timings &a, const Timings &b)
+{
+    return a.pixelClockHz == b.pixelClockHz &&
+           a.hVisible == b.hVisible && a.hSyncStart == b.hSyncStart &&
+           a.hSyncEnd == b.hSyncEnd && a.hTotal == b.hTotal &&
+           a.vVisible == b.vVisible && a.vSyncStart == b.vSyncStart &&
+           a.vSyncEnd == b.vSyncEnd && a.vTotal == b.vTotal &&
+           a.flags.interlaced == b.flags.interlaced &&
+           a.flags.doubleScan == b.flags.doubleScan &&
+           a.flags.hSyncPos == b.flags.hSyncPos &&
+           a.flags.vSyncPos == b.flags.vSyncPos;
+}
+
 #endif /* NVRMFB_STANDBY_H */

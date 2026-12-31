@@ -1531,7 +1531,13 @@ bool VoodooHDADevice::resume()
 			UNLOCK(); // xxx
 			for (int i = 0; i < funcGroup->audio.numPcmDevices; i++) {
 //				logMsg("OSS mixer reinitialization...\n");
-				mixerResume(&funcGroup->audio.pcmDevices[i]);
+				PcmDevice *pcmDev = &funcGroup->audio.pcmDevices[i];
+				// 按需功放管理模式下防止唤醒恢复睡前开启的 oGain。
+				if (mMixerDefaults[SOUND_MIXER_OGAIN] == 0) {
+					pcmDev->left[SOUND_MIXER_OGAIN] = 0;
+					pcmDev->right[SOUND_MIXER_OGAIN] = 0;
+				}
+				mixerResume(pcmDev);
 			}
 
 			LOCK(); // xxx
@@ -1558,6 +1564,16 @@ bool VoodooHDADevice::resume()
 	}
 
 	UNLOCK();
+
+	if (audioEngines) {
+		OSCollectionIterator *iter = OSCollectionIterator::withCollection(audioEngines);
+		if (iter) {
+			VoodooHDAEngine *eng;
+			while ((eng = OSDynamicCast(VoodooHDAEngine, iter->getNextObject())))
+				eng->syncAmpAfterResume();
+			iter->release();
+		}
+	}
 
 //	logMsg("Resume done.\n");
 
@@ -3263,37 +3279,40 @@ int VoodooHDADevice::audioCtlOssMixerSet(PcmDevice *pcmDevice, UInt32 dev, UInt3
 	
 	// 'ogain' is the special case implemented with EAPD.
 	if (dev == SOUND_MIXER_OGAIN) {
-		Widget *widget = NULL;
-		int i;
-		UInt32 orig;
-	
-		for (i = funcGroup->startNode; i < funcGroup->endNode; i++) {
-			widget = widgetGet(funcGroup, i);
+		int targetAssoc = (pcmDevice->playChanId >= 0 && pcmDevice->playChanId < mNumChannels) ?
+			mChannels[pcmDevice->playChanId].assocNum : -1;
+		bool found = false;
+
+		for (int i = funcGroup->startNode; i < funcGroup->endNode; i++) {
+			Widget *widget = widgetGet(funcGroup, i);
 			if (!widget || (widget->enable == 0))
 				continue;
 			if ((widget->type != HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_PIN_COMPLEX) ||
 			    	(widget->params.eapdBtl == HDAC_INVALID))
 				continue;
-			break;
+			// 按播放 assoc 隔离 EAPD 控制，避免扬声器与耳机互相干扰。
+			if (targetAssoc >= 0 && widget->bindAssoc != targetAssoc)
+				continue;
+			found = true;
+			UInt32 orig = widget->params.eapdBtl;
+			if (left == 0)
+				widget->params.eapdBtl &= ~HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
+			else
+				widget->params.eapdBtl |= HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
+			if (orig != widget->params.eapdBtl) {
+				UInt32 val = widget->params.eapdBtl;
+				if (funcGroup->audio.quirks & HDA_QUIRK_EAPDINV)
+					val ^= HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
+				sendCommand(HDA_CMD_SET_EAPD_BTL_ENABLE(funcGroup->codec->cad, widget->nid, val),
+						funcGroup->codec->cad);
+			}
+			if (targetAssoc < 0)
+				break;
 		}
-		
-		if (i >= funcGroup->endNode) {
-			UNLOCK();
-			return -1;
-		}
-		orig = widget->params.eapdBtl;
-		if (left == 0)
-			widget->params.eapdBtl &= ~HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
-		else
-			widget->params.eapdBtl |= HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
-		if (orig != widget->params.eapdBtl) {
-			UInt32 val = widget->params.eapdBtl;
-			if (funcGroup->audio.quirks & HDA_QUIRK_EAPDINV)
-				val ^= HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
-			sendCommand(HDA_CMD_SET_EAPD_BTL_ENABLE(funcGroup->codec->cad, widget->nid, val),
-					funcGroup->codec->cad);
-		}
+
 		UNLOCK();
+		if (!found)
+			return -1;
 		return (left | (left << 8));
 	}
 	//Slice

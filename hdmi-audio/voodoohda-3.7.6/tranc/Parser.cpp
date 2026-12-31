@@ -2344,15 +2344,20 @@ void VoodooHDADevice::audioPreparePinCtrl(FunctionGroup *funcGroup)
 			/* Input pin, configure for input. */
 			if (HDA_PARAM_PIN_CAP_INPUT_CAP(pincap))
 				widget->pin.ctrl |= HDA_CMD_SET_PIN_WIDGET_CTRL_IN_ENABLE;
-			if ((funcGroup->audio.quirks & HDA_QUIRK_IVREF100) && HDA_PARAM_PIN_CAP_VREF_CTRL_100(pincap))
-				widget->pin.ctrl |= HDA_CMD_SET_PIN_WIDGET_CTRL_VREF_ENABLE(
-						HDA_CMD_PIN_WIDGET_CTRL_VREF_ENABLE_100);
-			else if ((funcGroup->audio.quirks & HDA_QUIRK_IVREF80) && HDA_PARAM_PIN_CAP_VREF_CTRL_80(pincap))
-				widget->pin.ctrl |= HDA_CMD_SET_PIN_WIDGET_CTRL_VREF_ENABLE(
-				    	HDA_CMD_PIN_WIDGET_CTRL_VREF_ENABLE_80);
-			else if ((funcGroup->audio.quirks & HDA_QUIRK_IVREF50) && HDA_PARAM_PIN_CAP_VREF_CTRL_50(pincap))
-				widget->pin.ctrl |= HDA_CMD_SET_PIN_WIDGET_CTRL_VREF_ENABLE(
-						HDA_CMD_PIN_WIDGET_CTRL_VREF_ENABLE_50);
+			// Line=0 时跳过 VREF 偏置供电，避免空置 3.5mm 插孔引入底噪。
+			bool skipInputVref = ((widget->pin.config & HDA_CONFIG_DEFAULTCONF_DEVICE_MASK) == HDA_CONFIG_DEFAULTCONF_DEVICE_LINE_IN) &&
+				(mMixerDefaults[SOUND_MIXER_LINE] == 0);
+			if (!skipInputVref) {
+				if ((funcGroup->audio.quirks & HDA_QUIRK_IVREF100) && HDA_PARAM_PIN_CAP_VREF_CTRL_100(pincap))
+					widget->pin.ctrl |= HDA_CMD_SET_PIN_WIDGET_CTRL_VREF_ENABLE(
+							HDA_CMD_PIN_WIDGET_CTRL_VREF_ENABLE_100);
+				else if ((funcGroup->audio.quirks & HDA_QUIRK_IVREF80) && HDA_PARAM_PIN_CAP_VREF_CTRL_80(pincap))
+					widget->pin.ctrl |= HDA_CMD_SET_PIN_WIDGET_CTRL_VREF_ENABLE(
+							HDA_CMD_PIN_WIDGET_CTRL_VREF_ENABLE_80);
+				else if ((funcGroup->audio.quirks & HDA_QUIRK_IVREF50) && HDA_PARAM_PIN_CAP_VREF_CTRL_50(pincap))
+					widget->pin.ctrl |= HDA_CMD_SET_PIN_WIDGET_CTRL_VREF_ENABLE(
+							HDA_CMD_PIN_WIDGET_CTRL_VREF_ENABLE_50);
+			}
 		} else {
 			/* Output pin, configure for output. */
 			if (HDA_PARAM_PIN_CAP_OUTPUT_CAP(pincap))
@@ -2444,8 +2449,8 @@ void VoodooHDADevice::audioCommit(FunctionGroup *funcGroup)
 			sendCommand(HDA_CMD_SET_PIN_WIDGET_CTRL(cad, widget->nid, widget->pin.ctrl), cad);
 		if (widget->params.eapdBtl != HDAC_INVALID) {
 		    UInt32 val;
-			// 仅关闭未启用引脚的 EAPD，启用引脚保持稳态开启避免音量调节触发功放上电爆音。
-			if (widget->enable == 0)
+			// 未启用引脚或 oGain=0（按需功放管理）时保持 EAPD 关闭，覆盖额外/唤醒 verb 避免空闲底噪。
+			if (widget->enable == 0 || mMixerDefaults[SOUND_MIXER_OGAIN] == 0)
 				widget->params.eapdBtl &= ~HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
 			val = widget->params.eapdBtl;
 			if (funcGroup->audio.quirks & HDA_QUIRK_EAPDINV)

@@ -15,6 +15,7 @@ class IOAudioPort;
 class IOAudioSelectorControl;
 class IOAudioLevelControl;
 class IOAudioToggleControl;
+class IOTimerEventSource;
 
 extern int gVoodooHarmanDspEnable;
 extern int gVoodooHarmanDspGain;
@@ -55,6 +56,9 @@ public:
 	UInt32					oldOutVolumeRight;
 	UInt32					oldInputGain;
 	bool					mOutputMuted;
+	bool					mEapdEnabled;
+	bool					mStreamActive;
+	IOTimerEventSource		*mIdleAmpTimer;
 
 	// cue8chalk: flag for volume change fix
 	bool mEnableVolumeChangeFix;
@@ -86,9 +90,17 @@ public:
 	IOReturn volumeChanged(IOAudioControl *volumeControl, SInt32 oldValue, SInt32 newValue);
 	IOReturn muteChanged(IOAudioControl *muteControl, SInt32 oldValue, SInt32 newValue);
 
+	bool managesAnalogAmp() const;
+	void applyOutputVolumeAndEapd(PcmDevice *pcmDevice, UInt32 left, UInt32 right, bool muted);
+	void cancelAndReleaseIdleAmpTimer();
+	void syncAmpAfterResume();
+	static void idleAmpTimerFired(OSObject *owner, IOTimerEventSource *sender);
+	static IOReturn syncAmpAfterResumeAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
+
 	virtual bool initWithChannel(Channel *channel);
 	virtual void free() override;
 	virtual bool initHardware(IOService *provider) override;
+	virtual void stop(IOService *provider) override;
 
 	virtual IOReturn performAudioEngineStart() override;
 	virtual IOReturn performAudioEngineStop() override;

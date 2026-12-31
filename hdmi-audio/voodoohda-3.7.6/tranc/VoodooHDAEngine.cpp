@@ -10,6 +10,7 @@
 
 #include <libkern/version.h>
 #include <sys/sysctl.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/audio/IOAudioDefines.h>
 #include <IOKit/audio/IOAudioPort.h>
 #include <IOKit/audio/IOAudioSelectorControl.h>
@@ -82,8 +83,12 @@ SYSCTL_PROC(_debug, OID_AUTO, voodoohda_dsp_gain, CTLTYPE_INT | CTLFLAG_RW | CTL
 #define SAMPLE_CHANNELS		2	// forced stereo quirk is always enabled
 
 // 统一驱动栈在独显 240Hz 高 ISR 负载与混合模式下均留足 5.33 ms @ 48kHz 缓冲裕量，防止欠载杂音。
-#define SAMPLE_OFFSET		256
-#define SAMPLE_LATENCY		256
+#define SAMPLE_OFFSET			256
+#define SAMPLE_LATENCY			256
+
+#define IDLE_AMP_OFF_DELAY_MS		2000U
+#define AMP_EAPD_ON_SETTLE_MS		20U
+#define AMP_EAPD_OFF_SETTLE_MS		15U
 
 //extern const char * const gDeviceTypes[], * const gConnTypes[];
 
@@ -128,6 +133,9 @@ bool VoodooHDAEngine::initWithChannel(Channel *channel)
 	mChannel = channel;
 	mIsInternalSpeaker = false;
 	mOutputMuted = false;
+	mEapdEnabled = false;
+	mStreamActive = false;
+	mIdleAmpTimer = NULL;
 	resetSpeakerDsp();
 
 	result = true;
@@ -139,6 +147,8 @@ void VoodooHDAEngine::free()
 {
 //	logMsg("VoodooHDAEngine[%p]::free\n", this);
 
+	cancelAndReleaseIdleAmpTimer();
+
 	RELEASE(mStream);
 
 	RELEASE(mSelControl);
@@ -146,6 +156,98 @@ void VoodooHDAEngine::free()
 	mDevice = NULL;
 
 	super::free();
+}
+
+void VoodooHDAEngine::stop(IOService *provider)
+{
+	mStreamActive = false;
+	cancelAndReleaseIdleAmpTimer();
+	if (mEapdEnabled && managesAnalogAmp())
+		applyOutputVolumeAndEapd(mChannel->pcmDevice, oldOutVolumeLeft, oldOutVolumeRight, mOutputMuted);
+	super::stop(provider);
+}
+
+bool VoodooHDAEngine::managesAnalogAmp() const
+{
+	return mDevice && mChannel && mChannel->pcmDevice &&
+		!mUseSoftVolume && mChannel->direction == PCMDIR_PLAY &&
+		mDevice->mMixerDefaults[SOUND_MIXER_OGAIN] == 0;
+}
+
+void VoodooHDAEngine::cancelAndReleaseIdleAmpTimer()
+{
+	if (!mIdleAmpTimer)
+		return;
+	mIdleAmpTimer->cancelTimeout();
+	mIdleAmpTimer->disable();
+	IOWorkLoop *wl = mIdleAmpTimer->getWorkLoop();
+	if (wl)
+		wl->removeEventSource(mIdleAmpTimer);
+	RELEASE(mIdleAmpTimer);
+}
+
+void VoodooHDAEngine::applyOutputVolumeAndEapd(PcmDevice *pcmDevice, UInt32 left, UInt32 right, bool muted)
+{
+	if (!mDevice || !pcmDevice)
+		return;
+	if (!managesAnalogAmp()) {
+		if (muted)
+			mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, 0, 0);
+		else
+			mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, left, right);
+		return;
+	}
+
+	bool wantActive = mStreamActive && !muted && (left > 0 || right > 0);
+	if (wantActive && !mEapdEnabled) {
+		if (mIdleAmpTimer)
+			mIdleAmpTimer->cancelTimeout();
+		// 先静音再开启 EAPD 并等待功放稳定，消除上电爆音。
+		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, 0, 0);
+		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_OGAIN, 100, 100);
+		mEapdEnabled = true;
+		IOSleep(AMP_EAPD_ON_SETTLE_MS);
+		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, left, right);
+	} else if (!wantActive && mEapdEnabled) {
+		if (mIdleAmpTimer)
+			mIdleAmpTimer->cancelTimeout();
+		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, 0, 0);
+		IOSleep(AMP_EAPD_OFF_SETTLE_MS);
+		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_OGAIN, 0, 0);
+		mEapdEnabled = false;
+	} else {
+		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME,
+					     wantActive ? left : 0, wantActive ? right : 0);
+	}
+}
+
+void VoodooHDAEngine::idleAmpTimerFired(OSObject *owner, IOTimerEventSource *sender)
+{
+	VoodooHDAEngine *eng = OSDynamicCast(VoodooHDAEngine, owner);
+	if (eng && !eng->mStreamActive && eng->mEapdEnabled && eng->managesAnalogAmp())
+		eng->applyOutputVolumeAndEapd(eng->mChannel->pcmDevice,
+					      eng->oldOutVolumeLeft, eng->oldOutVolumeRight, eng->mOutputMuted);
+}
+
+IOReturn VoodooHDAEngine::syncAmpAfterResumeAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3)
+{
+	VoodooHDAEngine *eng = OSDynamicCast(VoodooHDAEngine, owner);
+	if (!eng)
+		return kIOReturnBadArgument;
+	eng->mEapdEnabled = false;
+	if (eng->managesAnalogAmp() && eng->mStreamActive)
+		eng->applyOutputVolumeAndEapd(eng->mChannel->pcmDevice,
+					      eng->oldOutVolumeLeft, eng->oldOutVolumeRight, eng->mOutputMuted);
+	return kIOReturnSuccess;
+}
+
+void VoodooHDAEngine::syncAmpAfterResume()
+{
+	IOWorkLoop *wl = getWorkLoop();
+	if (wl)
+		wl->runAction(syncAmpAfterResumeAction, this);
+	else
+		syncAmpAfterResumeAction(this, NULL, NULL, NULL, NULL);
 }
 
 static
@@ -469,7 +571,20 @@ bool VoodooHDAEngine::initHardware(IOService *provider)
 	}
 	mIsInternalSpeaker = false;
 	updateHarmanDspTarget();
-	
+
+	if (managesAnalogAmp() && !mIdleAmpTimer) {
+		IOWorkLoop *wl = getWorkLoop();
+		if (wl) {
+			mIdleAmpTimer = IOTimerEventSource::timerEventSource(this, idleAmpTimerFired);
+			if (mIdleAmpTimer) {
+				if (wl->addEventSource(mIdleAmpTimer) == kIOReturnSuccess)
+					mIdleAmpTimer->enable();
+				else
+					RELEASE(mIdleAmpTimer);
+			}
+		}
+	}
+
 	result = true;
 done:
 	if (!result)
@@ -803,6 +918,11 @@ int VoodooHDAEngine::getEngineId()
 IOReturn VoodooHDAEngine::performAudioEngineStart()
 {
 	resetSpeakerDsp();
+	if (mIdleAmpTimer)
+		mIdleAmpTimer->cancelTimeout();
+	mStreamActive = true;
+	if (managesAnalogAmp())
+		applyOutputVolumeAndEapd(mChannel->pcmDevice, oldOutVolumeLeft, oldOutVolumeRight, mOutputMuted);
 	takeTimeStamp(false);
 	mDevice->channelStart(mChannel);
 
@@ -902,6 +1022,10 @@ IOReturn VoodooHDAEngine::performAudioEngineStop()
 //	logMsg("VoodooHDAEngine[%p]::performAudioEngineStop\n", this);
 
 	mDevice->channelStop(mChannel);
+	mStreamActive = false;
+	// 延迟关闭 EAPD，既消除空闲底噪又避免连续短提示音反复开关功放。
+	if (managesAnalogAmp() && mEapdEnabled && mIdleAmpTimer)
+		mIdleAmpTimer->setTimeoutMS(IDLE_AMP_OFF_DELAY_MS);
   // Дренаж аппаратного FIFO перед выключением
   //IODelay(500);
 
@@ -1310,6 +1434,8 @@ IOReturn VoodooHDAEngine::volumeChanged(IOAudioControl *volumeControl, SInt32 ol
 						break;
 					if (mEnableVolumeChangeFix) {
 						mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_PCM, newValue, newValue);
+					} else if (managesAnalogAmp()) {
+						applyOutputVolumeAndEapd(pcmDevice, oldOutVolumeLeft, oldOutVolumeRight, mOutputMuted);
 					} else {
 						mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, newValue, oldOutVolumeRight);
 					}
@@ -1322,6 +1448,8 @@ IOReturn VoodooHDAEngine::volumeChanged(IOAudioControl *volumeControl, SInt32 ol
 						break;
 					if (mEnableVolumeChangeFix) {
 						mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_PCM, newValue, newValue);
+					} else if (managesAnalogAmp()) {
+						applyOutputVolumeAndEapd(pcmDevice, oldOutVolumeLeft, oldOutVolumeRight, mOutputMuted);
 					} else {
 						mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, oldOutVolumeLeft, newValue);
 					}
@@ -1375,8 +1503,13 @@ IOReturn VoodooHDAEngine::muteChanged(IOAudioControl *muteControl, SInt32 oldVal
 																			SOUND_MIXER_MIC;
     
 	PcmDevice *pcmDevice = mChannel->pcmDevice;
-	if (ossDev == SOUND_MIXER_VOLUME)
+	if (ossDev == SOUND_MIXER_VOLUME) {
 		mOutputMuted = (newValue != 0);
+		if (!mEnableMuteFix && managesAnalogAmp()) {
+			applyOutputVolumeAndEapd(pcmDevice, oldOutVolumeLeft, oldOutVolumeRight, mOutputMuted);
+			return kIOReturnSuccess;
+		}
+	}
     
 	if (newValue) {
         // VertexBZ: Mute fix
