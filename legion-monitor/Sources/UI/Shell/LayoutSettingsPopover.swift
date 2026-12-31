@@ -10,9 +10,10 @@ struct LayoutSettingsPopover: View {
     private static let refreshChoices: [Double] = [0.5, 1.0, 2.0, 5.0]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("界面与布局设置")
-                .font(.system(size: 13.5, weight: .semibold))
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("界面与布局设置")
+                    .font(.system(size: 13.5, weight: .semibold))
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("导航模式")
@@ -79,43 +80,7 @@ struct LayoutSettingsPopover: View {
                 .frame(width: 112)
             }
 
-            Toggle(
-                isOn: Binding(
-                    get: { layout.config.showMenuBarPercent },
-                    set: { layout.setShowMenuBarPercent($0) }
-                )
-            ) {
-                Text("菜单栏显示电池百分比")
-                    .font(.system(size: 12))
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("菜单栏信息显示（可多选）")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-
-                ForEach(MenuBarItemKind.allCases) { item in
-                    let isEnabled = layout.config.menuBarItems.contains(item)
-                    let isLastOne = isEnabled && layout.config.menuBarItems.count <= 1
-                    Toggle(
-                        isOn: Binding(
-                            get: { isEnabled },
-                            set: { _ in
-                                withAnimation(MonitorTheme.Motion.snappy) {
-                                    layout.toggleMenuBarItem(item)
-                                }
-                            }
-                        )
-                    ) {
-                        Label(item.title, systemImage: item.symbolName)
-                            .font(.system(size: 11.5))
-                    }
-                    .toggleStyle(.checkbox)
-                    .disabled(isLastOne)
-                }
-            }
+            MenuBarSettingsSection(layout: layout, monitor: monitor)
 
             Divider()
                 .opacity(0.6)
@@ -233,9 +198,10 @@ struct LayoutSettingsPopover: View {
                     Spacer()
                 }
             }
+            }
+            .padding(16)
         }
-        .padding(16)
-        .frame(width: 306)
+        .frame(width: 342, height: 540)
         .onAppear {
             monitor.refreshHelperStatus()
         }

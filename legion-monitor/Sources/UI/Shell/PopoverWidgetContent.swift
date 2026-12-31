@@ -294,11 +294,15 @@ struct PopoverWidgetContent: View {
                 if let pstate = gpu?.pstateLabel {
                     StatusPillView(text: pstate, tint: MonitorTheme.Colors.gpu)
                 } else if let hybrid = gpu?.hybrid, gpu?.sensorAvailable == false {
-                    StatusPillView(text: hybrid.backend.displayName, tint: MonitorTheme.Colors.cpu)
+                    let isDiscrete = hybrid.biosMode == .discrete
+                    StatusPillView(
+                        text: isDiscrete ? "BIOS 独显" : (hybrid.routingMode == .dgpuOnly ? "纯独显" : hybrid.backend.displayName),
+                        tint: (isDiscrete || hybrid.routingMode == .dgpuOnly) ? MonitorTheme.Colors.power : MonitorTheme.Colors.cpu
+                    )
                 }
                 Spacer(minLength: 4)
                 if let hybrid = gpu?.hybrid, gpu?.sensorAvailable == false {
-                    if let igpuW = hybrid.igpuPowerWatts {
+                    if let igpuW = hybrid.igpuPowerWatts, hybrid.biosMode != .discrete {
                         Text(Formatters.watts(igpuW))
                             .font(.system(size: 10.5, weight: .semibold))
                             .monospacedDigit()
@@ -306,12 +310,14 @@ struct PopoverWidgetContent: View {
                     }
                     Text("RTX \(hybrid.dgpuPowerState.displayName)")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Text(hybrid.igpuCoreMhz.map { "\($0) MHz" } ?? "--")
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(MonitorTheme.Colors.cpu)
-                        .contentTransition(.numericText())
+                        .foregroundStyle(hybrid.dgpuPowerState == .bootFallback ? MonitorTheme.Colors.warning : .secondary)
+                    if hybrid.biosMode != .discrete {
+                        Text(hybrid.igpuCoreMhz.map { "\($0) MHz" } ?? "--")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(MonitorTheme.Colors.cpu)
+                            .contentTransition(.numericText())
+                    }
                 } else {
                     Text(Formatters.watts(gpu?.powerWatts))
                         .font(.system(size: 10.5, weight: .semibold))
@@ -354,7 +360,7 @@ struct PopoverWidgetContent: View {
                     .foregroundStyle(.secondary)
                 }
 
-                if let hybrid = gpu?.hybrid {
+                if let hybrid = gpu?.hybrid, hybrid.biosMode != .discrete {
                     hybridQuickSwitchStrip(hybrid)
                 }
 
@@ -597,21 +603,19 @@ struct PopoverWidgetContent: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
                 HStack(spacing: 2) {
-                    popoverGpuModeButton(
-                        title: "纯核显",
-                        isSelected: !hybrid.bootAutoDgpuEnabled,
-                        tint: MonitorTheme.Colors.cpu
-                    ) {
-                        guard hybrid.bootAutoDgpuEnabled else { return }
-                        monitor.applyTuning(action: "dgpu", value: "auto-off", successToast: "已切换为纯核显省电启动（下次生效）")
-                    }
-                    popoverGpuModeButton(
-                        title: "双显混合",
-                        isSelected: hybrid.bootAutoDgpuEnabled,
-                        tint: MonitorTheme.Colors.gpu
-                    ) {
-                        guard !hybrid.bootAutoDgpuEnabled else { return }
-                        monitor.applyTuning(action: "dgpu", value: "auto-on", successToast: "已开启双显混合 RTD3 按需唤醒")
+                    ForEach(GpuRoutingMode.allCases) { mode in
+                        popoverGpuModeButton(
+                            title: mode.shortName,
+                            isSelected: hybrid.routingMode == mode,
+                            tint: popoverGpuModeTint(mode)
+                        ) {
+                            guard hybrid.routingMode != mode else { return }
+                            monitor.applyTuning(
+                                action: "dgpu",
+                                value: mode.rawValue,
+                                successToast: popoverGpuModeToast(mode)
+                            )
+                        }
                     }
                 }
                 .padding(2)
@@ -619,39 +623,45 @@ struct PopoverWidgetContent: View {
 
                 Spacer(minLength: 4)
 
-                if hybrid.dgpuPowerState == .d3cold && hybrid.legionHybridArmed {
-                    Button {
-                        monitor.applyTuning(action: "dgpu", value: "wake", successToast: "已唤醒 RTX 5060 (D3cold → D0)")
-                    } label: {
-                        Label("唤醒独显", systemImage: "bolt.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(MonitorTheme.Colors.gpu.opacity(0.16)))
-                            .foregroundStyle(MonitorTheme.Colors.gpu)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(monitor.isApplyingControl)
-                } else if hybrid.dgpuPowerState == .off && hybrid.legionHybridArmed {
-                    Button {
-                        monitor.applyTuning(action: "dgpu", value: "on", successToast: "正在热上电启用 RTX 5060")
-                    } label: {
-                        Label("启用独显", systemImage: "power")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(MonitorTheme.Colors.gpu.opacity(0.16)))
-                            .foregroundStyle(MonitorTheme.Colors.gpu)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(monitor.isApplyingControl)
-                } else if hybrid.dgpuPowerState == .d0 {
-                    StatusPillView(
-                        text: hybrid.dgpuHeadless ? "闲置自动 0W" : "外接直出",
-                        tint: MonitorTheme.Colors.disk,
-                        showsDot: true
-                    )
+            if hybrid.dgpuPowerState == .d3cold && hybrid.legionHybridArmed {
+                Button {
+                    monitor.applyTuning(action: "dgpu", value: "wake", successToast: "已唤醒独显 (D3 → D0)")
+                } label: {
+                    Label("唤醒", systemImage: "bolt.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(MonitorTheme.Colors.gpu.opacity(0.16)))
+                        .foregroundStyle(MonitorTheme.Colors.gpu)
                 }
+                .buttonStyle(.plain)
+                .disabled(monitor.isApplyingControl)
+            } else if hybrid.dgpuPowerState == .off && hybrid.legionHybridArmed {
+                Button {
+                    monitor.applyTuning(action: "dgpu", value: "on", successToast: "正在启用 RTX 5060")
+                } label: {
+                    Label("启用", systemImage: "power")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(MonitorTheme.Colors.gpu.opacity(0.16)))
+                        .foregroundStyle(MonitorTheme.Colors.gpu)
+                }
+                .buttonStyle(.plain)
+                .disabled(monitor.isApplyingControl)
+            } else if hybrid.dgpuPowerState == .d0 {
+                StatusPillView(
+                    text: hybrid.routingMode == .dgpuOnly
+                        ? "D0 常驻"
+                        : (hybrid.dgpuHeadless ? "闲置 0W" : "外接直出"),
+                    tint: hybrid.routingMode == .dgpuOnly ? MonitorTheme.Colors.power : MonitorTheme.Colors.disk,
+                    showsDot: true
+                )
+            }
             }
 
             Button {
@@ -703,7 +713,23 @@ struct PopoverWidgetContent: View {
         }
         .padding(.top, 2)
         .animation(MonitorTheme.Motion.standard, value: showDgpuApps)
-        .animation(MonitorTheme.Motion.snappy, value: hybrid.bootAutoDgpuEnabled)
+        .animation(MonitorTheme.Motion.snappy, value: hybrid.routingMode)
+    }
+
+    private func popoverGpuModeTint(_ mode: GpuRoutingMode) -> Color {
+        switch mode {
+        case .igpuOnly: return MonitorTheme.Colors.cpu
+        case .hybrid: return MonitorTheme.Colors.gpu
+        case .dgpuOnly: return MonitorTheme.Colors.power
+        }
+    }
+
+    private func popoverGpuModeToast(_ mode: GpuRoutingMode) -> String {
+        switch mode {
+        case .igpuOnly: return "已设为纯核显启动（下次生效）"
+        case .hybrid: return "已切回双显混合"
+        case .dgpuOnly: return "已开启纯独显"
+        }
     }
 
     private func popoverGpuModeButton(
@@ -719,8 +745,11 @@ struct PopoverWidgetContent: View {
         } label: {
             Text(title)
                 .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3.5)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(isSelected ? .white : Color.primary.opacity(0.8))
                 .background {
                     if isSelected {

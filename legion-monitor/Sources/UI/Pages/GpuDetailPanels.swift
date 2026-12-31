@@ -67,20 +67,25 @@ struct IgpuPerformanceDetailView: View {
 
         return VStack(spacing: 12) {
             if let hybrid {
-                HStack(spacing: 8) {
-                    StatusPillView(text: hybrid.backend.displayName, tint: MonitorTheme.Colors.gpu, showsDot: true)
-                    StatusPillView(
-                        text: hybrid.xeflipEnabled ? "零拷贝直出 (xeflip)" : "帧拷贝合成",
-                        tint: hybrid.xeflipEnabled ? MonitorTheme.Colors.disk : MonitorTheme.Colors.cpu
-                    )
-                    if let hz = latest?.gpu.displayRefreshHz {
-                        StatusPillView(text: String(format: "主屏 %.0f Hz", hz), tint: MonitorTheme.Colors.gpu)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        StatusPillView(
+                            text: hybrid.routingMode == .dgpuOnly ? "仅核显输出" : hybrid.backend.displayName,
+                            tint: hybrid.routingMode == .dgpuOnly ? MonitorTheme.Colors.power : MonitorTheme.Colors.gpu,
+                            showsDot: true
+                        )
+                        StatusPillView(
+                            text: hybrid.xeflipEnabled ? "零拷贝直出" : "帧拷贝",
+                            tint: hybrid.xeflipEnabled ? MonitorTheme.Colors.disk : MonitorTheme.Colors.cpu
+                        )
+                        if let hz = latest?.gpu.displayRefreshHz {
+                            StatusPillView(text: String(format: "%.0f Hz", hz), tint: MonitorTheme.Colors.gpu)
+                        }
+                        StatusPillView(
+                            text: hybrid.igpuExtDpActive ? "DP 已连" : "DP 未连",
+                            tint: hybrid.igpuExtDpActive ? MonitorTheme.Colors.disk : .secondary
+                        )
                     }
-                    StatusPillView(
-                        text: hybrid.igpuExtDpActive ? "外接 DP 在线" : "外接 DP 未连接",
-                        tint: hybrid.igpuExtDpActive ? MonitorTheme.Colors.disk : .secondary
-                    )
-                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -91,7 +96,7 @@ struct IgpuPerformanceDetailView: View {
             }
 
             HStack(spacing: 12) {
-                GlassCardView(title: "核显核心频率 (SLPC)", subtitle: "只读硬件频率遥测", symbolName: "speedometer", accent: MonitorTheme.Colors.gpu) {
+                GlassCardView(title: "核显频率", subtitle: "SLPC 只读", symbolName: "speedometer", accent: MonitorTheme.Colors.gpu) {
                     SparklineChartView(
                         series: clockSeries,
                         yDomain: 0...maxMhz,
@@ -102,7 +107,7 @@ struct IgpuPerformanceDetailView: View {
                     .frame(height: 195)
                 }
 
-                GlassCardView(title: "核显合成帧率", subtitle: "实时帧输出节奏", symbolName: "waveform.path.ecg", accent: MonitorTheme.Colors.cpu) {
+                GlassCardView(title: "合成帧率", subtitle: "实时输出", symbolName: "waveform.path.ecg", accent: MonitorTheme.Colors.cpu) {
                     SparklineChartView(
                         series: fpsSeries,
                         yDomain: 0...max(refreshCeiling, peakFps * 1.15),
@@ -115,7 +120,7 @@ struct IgpuPerformanceDetailView: View {
             }
 
             HStack(spacing: 12) {
-                GlassCardView(title: "核显功耗 (RAPL PP1)", subtitle: "只读硬件 GT 能耗域", symbolName: "bolt.fill", accent: MonitorTheme.Colors.power) {
+                GlassCardView(title: "核显功耗", subtitle: "RAPL PP1", symbolName: "bolt.fill", accent: MonitorTheme.Colors.power) {
                     SparklineChartView(
                         series: igpuPowerSeries,
                         showsAxes: true,
@@ -125,7 +130,7 @@ struct IgpuPerformanceDetailView: View {
                     .frame(height: 165)
                 }
 
-                GlassCardView(title: "核显显存分配趋势 (XeGfx VM)", symbolName: "memorychip", accent: MonitorTheme.Colors.memory) {
+                GlassCardView(title: "显存分配", subtitle: "XeGfx VM", symbolName: "memorychip", accent: MonitorTheme.Colors.memory) {
                     SparklineChartView(
                         series: vmSeries,
                         showsAxes: true,
@@ -277,22 +282,30 @@ struct DgpuPerformanceDetailView: View {
             if gpu?.sensorAvailable != true {
                 readonlyStatusBanner
             } else if let reasons = gpu?.throttleReasons, !reasons.isEmpty {
-                HStack(spacing: 6) {
-                    Text("当前 P-State")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    StatusPillView(text: gpu?.pstateLabel ?? "--", tint: MonitorTheme.Colors.gpuSecondary)
-                    Divider().frame(height: 12).padding(.horizontal, 4)
-                    Text("限频/状态")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    ForEach(reasons) { reason in
-                        StatusPillView(
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if hybrid?.routingMode == .dgpuOnly {
+                            StatusPillView(text: "D0 常驻", tint: MonitorTheme.Colors.power, showsDot: true)
+                        }
+                        Text("P-State")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        StatusPillView(text: gpu?.pstateLabel ?? "--", tint: MonitorTheme.Colors.gpuSecondary)
+                        Divider().frame(height: 12).padding(.horizontal, 4)
+                        Text("状态")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        ForEach(reasons) { reason in
+                            StatusPillView(
                             text: reason.label,
                             tint: reason.isThermalOrPowerAlert ? MonitorTheme.Colors.warning : .secondary
                         )
                     }
-                    Spacer(minLength: 0)
+                }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -303,7 +316,7 @@ struct DgpuPerformanceDetailView: View {
             }
 
             HStack(spacing: 12) {
-                GlassCardView(title: "GPU 引擎占用率", symbolName: "gauge.with.dots.needle.67percent", accent: MonitorTheme.Colors.gpuSecondary) {
+                GlassCardView(title: "引擎占用", symbolName: "gauge.with.dots.needle.67percent", accent: MonitorTheme.Colors.gpuSecondary) {
                     SparklineChartView(
                         series: utilSeries,
                         yDomain: 0...100,
@@ -315,7 +328,7 @@ struct DgpuPerformanceDetailView: View {
                     .frame(height: 185)
                 }
 
-                GlassCardView(title: "GPU 功耗与温度", symbolName: "bolt.fill", accent: MonitorTheme.Colors.power) {
+                GlassCardView(title: "功耗与温度", symbolName: "bolt.fill", accent: MonitorTheme.Colors.power) {
                     VStack(spacing: 8) {
                         SparklineChartView(
                             series: powerSeries,
@@ -339,7 +352,7 @@ struct DgpuPerformanceDetailView: View {
             }
 
             HStack(spacing: 12) {
-                GlassCardView(title: "核心 / 视频时钟频率", symbolName: "waveform.path.ecg", accent: MonitorTheme.Colors.cpu) {
+                GlassCardView(title: "时钟频率", symbolName: "waveform.path.ecg", accent: MonitorTheme.Colors.cpu) {
                     SparklineChartView(
                         series: clockSeries,
                         showsAxes: true,
@@ -350,7 +363,7 @@ struct DgpuPerformanceDetailView: View {
                     .frame(height: 165)
                 }
 
-                GlassCardView(title: "显存分配趋势", symbolName: "memorychip", accent: MonitorTheme.Colors.gpuSecondary) {
+                GlassCardView(title: "显存占用", symbolName: "memorychip", accent: MonitorTheme.Colors.gpuSecondary) {
                     SparklineChartView(
                         series: vramSeries,
                         showsAxes: true,
@@ -363,9 +376,10 @@ struct DgpuPerformanceDetailView: View {
 
             PerformanceSpecGrid(items: [
                 ("显卡名称", dgpuName),
+                ("BIOS 模式", hybrid?.biosMode.displayName ?? "--"),
                 ("供电状态", hybrid?.dgpuPowerState.displayName ?? (gpu?.sensorAvailable == true ? "在线 D0" : "待就绪")),
-                ("工作模式", hybrid.map { $0.dgpuHeadless ? "无头计算/渲染卸载" : "外接直出" } ?? "独显直连"),
-                ("RTD3 休眠 / 唤醒", hybrid.map { "\($0.rtd3OffCount) 次 / \($0.rtd3OnCount) 次" } ?? "--"),
+                ("工作模式", workModeLabel),
+                ("RTD3 休眠 / 唤醒", hybrid.map { $0.biosMode == .discrete ? "已停用（BIOS 独显）" : "\($0.rtd3OffCount) 次 / \($0.rtd3OnCount) 次" } ?? "--"),
                 ("GPU 温度", Formatters.tempC(gpu?.temperatureC)),
                 ("GPU 功耗 / 功耗墙", "\(Formatters.watts(gpu?.powerWatts)) / \(Formatters.watts(gpu?.powerLimitEnforcedWatts))"),
                 ("核心 / 目标频率", "\(gpu?.coreClockMhz.map { "\($0)" } ?? "--") / \(gpu?.targetCoreClockMhz.map { "\($0) MHz" } ?? "--")"),
@@ -380,18 +394,32 @@ struct DgpuPerformanceDetailView: View {
         }
     }
 
+    private var workModeLabel: String {
+        guard let hybrid else { return "独显直连" }
+        if hybrid.dgpuPowerState == .bootFallback { return "启动保护回退 (NVRMBootFB)" }
+        if hybrid.biosMode == .discrete { return "BIOS 独显直连" }
+        return hybrid.dgpuHeadless ? "无头计算/渲染卸载" : "外接直出"
+    }
+
     private var readonlyStatusBanner: some View {
         let isD3cold = hybrid?.dgpuPowerState == .d3cold
         let isOff = hybrid?.dgpuPowerState == .off
-        let tint = isD3cold ? MonitorTheme.Colors.cpu : MonitorTheme.Colors.gpuSecondary
+        let isFallback = hybrid?.dgpuPowerState == .bootFallback
+        let tint = isD3cold ? MonitorTheme.Colors.cpu : (isFallback ? MonitorTheme.Colors.warning : MonitorTheme.Colors.gpuSecondary)
         let title: String
         let detail: String
-        if isD3cold {
+        if isFallback {
+            title = "独显驱动未加载（启动保护回退）"
+            detail = "RTX 5060 在线但 NVRM 未挂载（当前使用软件帧缓冲 NVRMBootFB），壁纸与液体玻璃暂不可用；修复后重启可恢复。"
+        } else if isD3cold {
             title = "独显当前处于 0W D3cold 休眠"
             detail = "后台已暂停 NV00DE 传感轮询以维持零唤醒省电；性能页仅做只读预览，如需唤醒独显或修改策略请前往「电源与电池」。"
         } else if isOff {
             title = "独显当前已断电离线"
             detail = "RTX 5060 未上电枚举，待机功耗为 0 W；如需上电启用或修改分流名单请前往「电源与电池」。"
+        } else if hybrid?.biosMode == .discrete {
+            title = "BIOS 独显直连 · 等待传感器通道"
+            detail = "未获取到 RUSD 共享块时仅展示基础显示与 TGP 状态。"
         } else if hybrid != nil {
             title = "独显 D0 闲置待休眠"
             detail = "当前无其他进程持有独显会话，后台不主动打开连接以防干扰 60 秒 RTD3 休眠；应用调用 RTX 5060 时将自动启用按需短读传感。"
@@ -401,7 +429,7 @@ struct DgpuPerformanceDetailView: View {
         }
 
         return HStack(spacing: 10) {
-            Image(systemName: isD3cold ? "leaf.circle.fill" : "info.circle.fill")
+            Image(systemName: isD3cold ? "leaf.circle.fill" : (isFallback ? "exclamationmark.triangle.fill" : "info.circle.fill"))
                 .font(.system(size: 16))
                 .foregroundStyle(tint)
             VStack(alignment: .leading, spacing: 2) {

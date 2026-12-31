@@ -81,9 +81,9 @@ SYSCTL_PROC(_debug, OID_AUTO, voodoohda_dsp_gain, CTLTYPE_INT | CTLFLAG_RW | CTL
 
 #define SAMPLE_CHANNELS		2	// forced stereo quirk is always enabled
 
-// 混合模式下适度提高采样偏移与延迟裕量（2.67/1.33 ms @ 48kHz），保持一致缓存 DMA 无欠载。
-#define SAMPLE_OFFSET		128
-#define SAMPLE_LATENCY		64
+// 统一驱动栈在独显 240Hz 高 ISR 负载与混合模式下均留足 5.33 ms @ 48kHz 缓冲裕量，防止欠载杂音。
+#define SAMPLE_OFFSET		256
+#define SAMPLE_LATENCY		256
 
 //extern const char * const gDeviceTypes[], * const gConnTypes[];
 

@@ -12,7 +12,10 @@ final class StatusBarController: NSObject {
     let serviceViewModel = ServiceViewModel()
     let historyViewModel = HistoryViewModel()
 
-    private let statusItem: NSStatusItem
+    private static let combinedKey = "combined"
+    private var statusItems: [(key: String, item: NSStatusItem)] = []
+    private var combinedHitRects: [(kind: MenuBarItemKind, rect: NSRect)] = []
+    private var activePopoverKey: String?
     private var panelController: StatusBarPanelController?
     private var cancellables = Set<AnyCancellable>()
     private var showWindowObserver: NSObjectProtocol?
@@ -39,19 +42,19 @@ final class StatusBarController: NSObject {
     }
 
     init(openMainWindowOnLaunch: Bool = false) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
 
         chargeViewModel.onSnapshotUpdated = { [weak self] snapshot in
-            self?.updateStatusItem(snapshot)
             self?.monitorStore.updateBatterySnapshot(snapshot)
+            self?.refreshStatusBarDisplay()
         }
         processViewModel.onSnapshotRefreshed = { [weak self] top in
             self?.monitorStore.updateSharedTopProcesses(top)
         }
 
-        configureStatusButton()
         configurePopover()
+        syncStatusItemsIfNeeded()
+        refreshStatusBarDisplay()
         bindLayoutChanges()
         registerDistributedNotification()
 
@@ -65,7 +68,13 @@ final class StatusBarController: NSObject {
         }
     }
 
-    func showMainWindow() {
+    func showMainWindow(destination: TabDestination? = nil, metric: PerformanceMetricKind? = nil) {
+        if let destination {
+            layoutViewModel.selectedDestination = destination
+        }
+        if let metric {
+            layoutViewModel.selectedPerformanceMetric = metric
+        }
         panelController?.close()
         mainWindowController.showWindowAndActivate()
     }
@@ -83,27 +92,59 @@ final class StatusBarController: NSObject {
         panelController?.close()
         panelController = nil
         mainWindowController.shutdown()
-        NSStatusBar.system.removeStatusItem(statusItem)
+        removeAllStatusItems()
     }
 
-    private func configureStatusButton() {
-        guard let button = statusItem.button else { return }
-        button.target = self
-        button.action = #selector(handleStatusButtonClick(_:))
-        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        updateStatusIcon(mode: .conservation, percentage: nil, tooltip: "LegionMonitor · 读取中…")
+    private func desiredStatusItemKeys() -> [String] {
+        if !layoutViewModel.config.separateMenuBarItems {
+            return [Self.combinedKey]
+        }
+        return layoutViewModel.enabledMenuBarConfigs.map { $0.kind.rawValue }
+    }
+
+    private func syncStatusItemsIfNeeded() {
+        let wanted = desiredStatusItemKeys()
+        let current = statusItems.map(\.key)
+        guard wanted != current else { return }
+
+        if panelController?.isShown == true {
+            panelController?.close()
+        }
+        removeAllStatusItems()
+
+        // NSStatusBar 将新创建的项插入到已有项左侧，倒序创建可保证视觉从左到右与配置顺序一致。
+        var created: [(key: String, item: NSStatusItem)] = []
+        for key in wanted.reversed() {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            if let button = item.button {
+                button.target = self
+                button.action = #selector(handleStatusButtonClick(_:))
+                button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+                button.identifier = NSUserInterfaceItemIdentifier(key)
+            }
+            created.append((key, item))
+        }
+        statusItems = created.reversed()
+    }
+
+    private func removeAllStatusItems() {
+        for entry in statusItems {
+            NSStatusBar.system.removeStatusItem(entry.item)
+        }
+        statusItems.removeAll()
     }
 
     private func configurePopover() {
         panelController = StatusBarPanelController(
-            rootView: makePopoverView(maxHeight: 680),
+            rootView: makeCombinedPopoverView(maxHeight: 680),
             onClose: { [weak self] in
+                self?.activePopoverKey = nil
                 self?.powerMonitor.stopPopoverPolling()
             }
         )
     }
 
-    private func makePopoverView(maxHeight: CGFloat) -> ChargePopoverView {
+    private func makeCombinedPopoverView(maxHeight: CGFloat) -> ChargePopoverView {
         ChargePopoverView(
             charge: chargeViewModel,
             monitor: monitorStore,
@@ -120,11 +161,46 @@ final class StatusBarController: NSObject {
         )
     }
 
+    private func makeDetailPopoverView(kind: MenuBarItemKind, maxHeight: CGFloat) -> MenuBarDetailPopoverView {
+        MenuBarDetailPopoverView(
+            kind: kind,
+            charge: chargeViewModel,
+            monitor: monitorStore,
+            layout: layoutViewModel,
+            processVM: processViewModel,
+            maxPanelHeight: maxHeight,
+            onHeightChanged: { [weak self] desiredHeight in
+                self?.panelController?.setPreferredContentHeight(desiredHeight)
+            },
+            onOpenMainWindow: { [weak self] destination in
+                let metric: PerformanceMetricKind? = {
+                    switch kind {
+                    case .cpu: return .cpu
+                    case .gpu: return .gpu0
+                    case .memory: return .memory
+                    case .disk: return .disk
+                    case .sensors: return .power
+                    case .battery, .network: return nil
+                    }
+                }()
+                self?.showMainWindow(destination: destination, metric: metric)
+            },
+            onQuit: { NSApp.terminate(nil) }
+        )
+    }
+
     private func bindLayoutChanges() {
         layoutViewModel.$config
-            .map { [$0.showMenuBarPercent.description] + $0.menuBarItems.map(\.rawValue) }
+            .map { config in
+                MenuBarLayoutSignature(
+                    separate: config.separateMenuBarItems,
+                    showPercent: config.showMenuBarPercent,
+                    configs: config.menuBarItemConfigs
+                )
+            }
             .removeDuplicates()
             .sink { [weak self] _ in
+                self?.syncStatusItemsIfNeeded()
                 self?.refreshStatusBarDisplay()
             }
             .store(in: &cancellables)
@@ -132,11 +208,7 @@ final class StatusBarController: NSObject {
         monitorStore.$latest
             .throttle(for: .milliseconds(900), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] _ in
-                guard let self else { return }
-                let hasDynamicItem = self.layoutViewModel.config.menuBarItems.contains { $0 != .battery }
-                if hasDynamicItem {
-                    self.refreshStatusBarDisplay()
-                }
+                self?.refreshStatusBarDisplay()
             }
             .store(in: &cancellables)
 
@@ -194,34 +266,68 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func handleStatusButtonClick(_ sender: NSStatusBarButton) {
+        let baseKey = sender.identifier?.rawValue ?? Self.combinedKey
         let event = NSApp.currentEvent
         let isRightClick = event?.type == .rightMouseUp
             || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
 
         if isRightClick {
             panelController?.close()
-            showContextMenu()
+            if let entry = statusItems.first(where: { $0.key == baseKey }) {
+                showContextMenu(on: entry.item)
+            }
             return
         }
-        togglePopover(sender)
+
+        if baseKey == Self.combinedKey {
+            // 紧凑合并模式下依据点击 X 坐标命中具体指标热区，保留单图标省空间优势与按项详情弹窗。
+            let hit = hitTestCombinedZone(button: sender, event: event)
+            if let hit {
+                togglePopover(key: hit.kind.rawValue, anchor: sender, subRect: hit.rect)
+                return
+            }
+        }
+        togglePopover(key: baseKey, anchor: sender, subRect: nil)
     }
 
-    private func togglePopover(_ anchor: NSStatusBarButton) {
+    private func hitTestCombinedZone(button: NSStatusBarButton, event: NSEvent?) -> (kind: MenuBarItemKind, rect: NSRect)? {
+        guard !combinedHitRects.isEmpty, let event, let image = button.image else { return nil }
+        let local = button.convert(event.locationInWindow, from: nil)
+        // NSImage 居中绘制在 button.bounds 内，将按钮局部坐标换算回图像左下原点坐标。
+        let originX = (button.bounds.width - image.size.width) * 0.5
+        let localX = local.x - originX
+        let matched = combinedHitRects.first { localX >= $0.rect.minX && localX <= $0.rect.maxX }
+            ?? combinedHitRects.min(by: { abs($0.rect.midX - localX) < abs($1.rect.midX - localX) })
+        guard let matched else { return nil }
+        let mapped = NSRect(x: originX + matched.rect.minX, y: 0, width: matched.rect.width, height: button.bounds.height)
+        return (matched.kind, mapped)
+    }
+
+    private func togglePopover(key: String, anchor: NSStatusBarButton, subRect: NSRect?) {
         guard let panelController else { return }
-        if panelController.isShown {
+        if panelController.isShown && activePopoverKey == key {
             panelController.close()
             return
         }
+        activePopoverKey = key
         chargeViewModel.refresh(forceECUpdate: true)
         monitorStore.refreshNow()
         monitorStore.refreshHelperStatus()
-        let maxHeight = panelController.maxAvailablePanelHeight(relativeTo: anchor)
-        panelController.updateRootView(makePopoverView(maxHeight: maxHeight))
-        panelController.show(relativeTo: anchor)
+        let maxHeight = panelController.maxAvailablePanelHeight(relativeTo: anchor, subRect: subRect)
+
+        if key == Self.combinedKey {
+            panelController.updateRootView(makeCombinedPopoverView(maxHeight: maxHeight))
+        } else if let kind = MenuBarItemKind(rawValue: key) {
+            panelController.updateRootView(makeDetailPopoverView(kind: kind, maxHeight: maxHeight))
+        } else {
+            panelController.updateRootView(makeCombinedPopoverView(maxHeight: maxHeight))
+        }
+
+        panelController.show(relativeTo: anchor, subRect: subRect)
         powerMonitor.startPopoverPolling()
     }
 
-    private func showContextMenu() {
+    private func showContextMenu(on item: NSStatusItem) {
         let menu = NSMenu()
         let current = chargeViewModel.activeMode
 
@@ -254,7 +360,7 @@ final class StatusBarController: NSObject {
         menu.addItem(fullItem)
 
         let toggleItem = NSMenuItem(
-            title: "快速切换模式",
+            title: "快速切换充电模式",
             action: #selector(toggleModeAction),
             keyEquivalent: ""
         )
@@ -290,71 +396,89 @@ final class StatusBarController: NSObject {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
+        item.menu = menu
+        item.button?.performClick(nil)
         // 菜单弹出后清空引用，确保下次左键仍触发自定义弹窗。
-        statusItem.menu = nil
-    }
-
-    private func updateStatusItem(_ snapshot: BatterySnapshot) {
-        refreshStatusBarDisplay()
+        item.menu = nil
     }
 
     private func refreshStatusBarDisplay() {
-        updateStatusIcon(
-            mode: chargeViewModel.activeMode,
-            percentage: chargeViewModel.snapshot?.percentage,
-            tooltip: makeTooltip(snapshot: chargeViewModel.snapshot)
-        )
-    }
+        let battery = chargeViewModel.snapshot ?? monitorStore.latest?.battery
+        let latest = monitorStore.latest
+        let history = monitorStore.history
+        let showPct = layoutViewModel.config.showMenuBarPercent
+        let configsByKind = Dictionary(uniqueKeysWithValues: layoutViewModel.config.menuBarItemConfigs.map { ($0.kind, $0) })
 
-    private func makeTooltip(snapshot: BatterySnapshot?) -> String {
-        guard let snapshot else { return "LegionMonitor · 读取中…" }
-        var parts = ["LegionMonitor", snapshot.mode.displayName, "\(snapshot.percentage)%", snapshot.statusText]
-        if let latest = monitorStore.latest {
-            parts.append(String(format: "CPU %.0f%%", latest.cpu.totalUsage))
-            if let gpuT = latest.gpu.temperatureC {
-                parts.append(Formatters.tempC(gpuT))
+        for entry in statusItems {
+            guard let button = entry.item.button else { continue }
+            button.title = ""
+            button.imagePosition = .imageOnly
+
+            if entry.key == Self.combinedKey {
+                button.toolTip = makeTooltip(snapshot: battery, kind: nil)
+                let rendered = StatusBarWidgetRenderer.renderCombined(
+                    configs: layoutViewModel.config.menuBarItemConfigs,
+                    showBatteryPercent: showPct,
+                    battery: battery,
+                    latest: latest,
+                    history: history,
+                    appearance: button.effectiveAppearance
+                )
+                button.image = rendered?.image
+                combinedHitRects = rendered?.hitRects ?? []
+            } else if let kind = MenuBarItemKind(rawValue: entry.key), let cfg = configsByKind[kind] {
+                button.toolTip = makeTooltip(snapshot: battery, kind: kind)
+                button.image = StatusBarWidgetRenderer.renderItemImage(
+                    config: cfg,
+                    showBatteryPercent: showPct,
+                    battery: battery,
+                    latest: latest,
+                    history: history,
+                    appearance: button.effectiveAppearance
+                )
             }
         }
-        return parts.joined(separator: " · ")
     }
 
-    private func updateStatusIcon(mode: ChargeMode, percentage: Int?, tooltip: String) {
-        guard let button = statusItem.button else { return }
-        button.toolTip = tooltip
-
-        let items = layoutViewModel.config.menuBarItems
-        if items == [.battery] {
-            let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
-            let image = NSImage(systemSymbolName: mode.symbolName, accessibilityDescription: mode.displayName)?
-                .withSymbolConfiguration(config)
-            image?.isTemplate = true
-            button.image = image
-            if layoutViewModel.config.showMenuBarPercent, let percentage {
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
-                ]
-                button.attributedTitle = NSAttributedString(string: " \(percentage)%", attributes: attrs)
-                button.imagePosition = .imageLeading
-            } else {
-                button.title = ""
-                button.imagePosition = .imageOnly
+    private func makeTooltip(snapshot: BatterySnapshot?, kind: MenuBarItemKind?) -> String {
+        let latest = monitorStore.latest
+        guard let kind else {
+            guard let snapshot else { return "LegionMonitor · 读取中…" }
+            var parts = ["LegionMonitor", snapshot.mode.displayName, "\(snapshot.percentage)%", snapshot.statusText]
+            if let latest {
+                parts.append(String(format: "CPU %.0f%%", latest.cpu.totalUsage))
+                if let gpuT = latest.gpu.temperatureC {
+                    parts.append(Formatters.tempC(gpuT))
+                }
             }
-            return
+            return parts.joined(separator: " · ")
         }
-
-        let image = StatusBarWidgetRenderer.renderCombinedImage(
-            items: items,
-            showBatteryPercent: layoutViewModel.config.showMenuBarPercent,
-            battery: chargeViewModel.snapshot ?? monitorStore.latest?.battery,
-            latest: monitorStore.latest,
-            history: monitorStore.history,
-            appearance: button.effectiveAppearance
-        )
-        button.title = ""
-        button.image = image
-        button.imagePosition = .imageOnly
+        switch kind {
+        case .battery:
+            guard let snapshot else { return "电池 · 读取中…" }
+            return "电池 \(snapshot.percentage)% · \(snapshot.statusText) · \(Formatters.watts(snapshot.watts))"
+        case .cpu:
+            guard let latest else { return "CPU · 读取中…" }
+            return String(format: "CPU %.1f%% · %@ · %@", latest.cpu.totalUsage, Formatters.watts(latest.power.effectiveCpuWatts), Formatters.tempC(latest.power.effectiveCpuTempC))
+        case .gpu:
+            guard let latest else { return "GPU · 读取中…" }
+            if latest.gpu.sensorAvailable {
+                return "GPU \(Formatters.percent(latest.gpu.utilizationPercent ?? 0)) · \(Formatters.tempC(latest.gpu.temperatureC)) · \(Formatters.watts(latest.gpu.powerWatts))"
+            }
+            return "iGPU \(latest.gpu.hybrid?.igpuCoreMhz.map { "\($0) MHz" } ?? "--") · 5060 \(latest.gpu.hybrid?.dgpuPowerState.displayName ?? "--")"
+        case .memory:
+            guard let latest else { return "内存 · 读取中…" }
+            return "内存 \(Formatters.percent(latest.memory.usedPercent)) · \(Formatters.bytes(latest.memory.usedBytes)) / \(Formatters.bytes(latest.memory.totalBytes))"
+        case .disk:
+            guard let latest else { return "存储 · 读取中…" }
+            return "存储 已用 \(Formatters.percent(latest.disk.rootUsedPercent)) · R \(Formatters.rate(latest.disk.readBytesPerSec)) · W \(Formatters.rate(latest.disk.writeBytesPerSec))"
+        case .network:
+            guard let latest else { return "网络 · 读取中…" }
+            return "网络 ↓ \(Formatters.rate(latest.network.downloadBytesPerSec)) · ↑ \(Formatters.rate(latest.network.uploadBytesPerSec))"
+        case .sensors:
+            guard let latest else { return "传感器 · 读取中…" }
+            return "CPU \(Formatters.tempC(latest.power.effectiveCpuTempC)) · GPU \(Formatters.tempC(latest.gpu.temperatureC))"
+        }
     }
 
     @objc private func openMainWindowAction() {
@@ -385,4 +509,10 @@ final class StatusBarController: NSObject {
     @objc private func quitAction() {
         NSApp.terminate(nil)
     }
+}
+
+private struct MenuBarLayoutSignature: Equatable {
+    let separate: Bool
+    let showPercent: Bool
+    let configs: [MenuBarItemConfig]
 }

@@ -208,7 +208,10 @@ struct DashboardCardContent: View {
                 if let pstate = gpu?.pstateLabel {
                     StatusPillView(text: pstate, tint: MonitorTheme.Colors.gpu)
                 } else if let hybrid {
-                    StatusPillView(text: "RTX \(hybrid.dgpuPowerState.displayName)", tint: hybrid.dgpuPowerState == .d3cold ? MonitorTheme.Colors.cpu : MonitorTheme.Colors.gpu, showsDot: true)
+                    let pillTint: Color = hybrid.dgpuPowerState == .bootFallback
+                        ? MonitorTheme.Colors.warning
+                        : (hybrid.dgpuPowerState == .d3cold ? MonitorTheme.Colors.cpu : MonitorTheme.Colors.gpu)
+                    StatusPillView(text: "5060 \(hybrid.dgpuPowerState.displayName)", tint: pillTint, showsDot: true)
                 }
                 if let hybrid, !hasLive, let igpuW = hybrid.igpuPowerWatts {
                     StatusPillView(text: "核显 \(Formatters.watts(igpuW))", symbolName: "bolt.fill", tint: MonitorTheme.Colors.power)
@@ -234,35 +237,40 @@ struct DashboardCardContent: View {
             )
             .frame(minHeight: card.span == .small ? 58 : 112, maxHeight: card.span == .small ? 68 : 144)
 
-            HStack(spacing: 6) {
-                if let hybrid, !hasLive {
-                    StatusPillView(text: hybrid.backend.displayName, tint: MonitorTheme.Colors.cpu, showsDot: true)
-                    StatusPillView(text: String(format: "iGPU %.0f fps", hybrid.igpuFps), tint: MonitorTheme.Colors.gpu)
-                    if hybrid.rtd3Hooked && hybrid.rtd3OffCount > 0 {
-                        StatusPillView(text: "RTD3 ×\(hybrid.rtd3OffCount)", tint: MonitorTheme.Colors.disk)
-                    }
-                } else {
-                    StatusPillView(
-                        text: String(format: "Flip %.0f fps", gpu?.flipsPerSecond ?? 0),
-                        tint: MonitorTheme.Colors.gpu
-                    )
-                    if let limit = gpu?.powerLimitEnforcedWatts {
-                        StatusPillView(text: String(format: "功耗墙 %.0f W", limit), tint: MonitorTheme.Colors.power)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if let hybrid, !hasLive {
+                        if hybrid.biosMode == .discrete {
+                            StatusPillView(text: "BIOS 独显", tint: MonitorTheme.Colors.power, showsDot: true)
+                        } else {
+                            StatusPillView(text: hybrid.routingMode == .dgpuOnly ? "纯独显" : hybrid.backend.displayName, tint: MonitorTheme.Colors.cpu, showsDot: true)
+                            StatusPillView(text: String(format: "iGPU %.0f fps", hybrid.igpuFps), tint: MonitorTheme.Colors.gpu)
+                            if hybrid.rtd3Hooked && hybrid.rtd3OffCount > 0 {
+                                StatusPillView(text: "休眠 ×\(hybrid.rtd3OffCount)", tint: MonitorTheme.Colors.disk)
+                            }
+                        }
                     } else {
                         StatusPillView(
-                            text: gpu?.tgpActive == true ? "TGP 启用" : "TGP 待机",
-                            tint: gpu?.tgpActive == true ? MonitorTheme.Colors.disk : .secondary,
-                            showsDot: true
+                            text: String(format: "Flip %.0f fps", gpu?.flipsPerSecond ?? 0),
+                            tint: MonitorTheme.Colors.gpu
                         )
-                    }
-                    if let primaryReason = gpu?.throttleReasons.first(where: { $0.isThermalOrPowerAlert }) ?? gpu?.throttleReasons.first {
-                        StatusPillView(
-                            text: primaryReason.label,
-                            tint: primaryReason.isThermalOrPowerAlert ? MonitorTheme.Colors.warning : .secondary
-                        )
+                        if let limit = gpu?.powerLimitEnforcedWatts {
+                            StatusPillView(text: String(format: "功耗墙 %.0f W", limit), tint: MonitorTheme.Colors.power)
+                        } else {
+                            StatusPillView(
+                                text: gpu?.tgpActive == true ? "TGP 开" : "TGP 待机",
+                                tint: gpu?.tgpActive == true ? MonitorTheme.Colors.disk : .secondary,
+                                showsDot: true
+                            )
+                        }
+                        if let primaryReason = gpu?.throttleReasons.first(where: { $0.isThermalOrPowerAlert }) ?? gpu?.throttleReasons.first {
+                            StatusPillView(
+                                text: primaryReason.label,
+                                tint: primaryReason.isThermalOrPowerAlert ? MonitorTheme.Colors.warning : .secondary
+                            )
+                        }
                     }
                 }
-                Spacer(minLength: 0)
             }
         }
     }

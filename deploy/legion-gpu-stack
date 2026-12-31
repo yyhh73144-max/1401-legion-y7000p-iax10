@@ -1,0 +1,634 @@
+#!/bin/bash
+# Reversible, rollback-safe GPU stack switcher for Legion Y7000P IAX10 (Discrete <-> Hybrid).
+# Keeps VoodooHDA 3.7.6, passive LegionHybrid.kext 0.4.7, and NVRAM xeintelfb-brightness intact.
+# Canonical source: /Users/mfxiao/wtl-hybrid-build/src/LYLegionHybrid/daemon/legion-gpu-stack
+set -euo pipefail
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+PROFILES="${LEGION_GPU_PROFILES:-/Users/mfxiao/wtl-hybrid-build/gpu-stack-profiles}"
+EXT_DIR="${LEGION_EXT_DIR:-/Library/Extensions}"
+GB_DIR="${LEGION_GB_DIR:-/Library/GPUBundles}"
+NVMTL_DIR="$GB_DIR/nvmtl"
+XE_DIR="${LEGION_XE_DIR:-/Library/XeGfx/desktop}"
+KC_PATH="${LEGION_KC_PATH:-/Library/KernelCollections/AuxiliaryKernelExtensions.kc}"
+LOCK_DIR="/var/run/legion-gpu-stack.lock"
+
+HYBRID_EXTRA_KEXTS=(XeGfx.kext XeGfxIntelFB.kext XeGfxAGDC.kext XeGfxAccel.kext)
+HYBRID_EXTRA_IDS=(org.watchthelight.XeGfx org.watchthelight.XeGfxIntelFB org.watchthelight.XeGfxAGDC org.watchthelight.XeGfxAccel)
+HYBRID_NVMTL_FILES=(libvulkan_intel.dylib libdrm.2.dylib intel_icd.json)
+PRESERVED_KEXT_IDS=(org.voodoo.driver.VoodooHDA com.kslengyu.LegionHybrid com.nullmoth.NVRM com.nullmoth.NMTrustList)
+NVRAM_GUID=7C436110-AB2A-4BBB-A880-FE41995C9F82
+MIN_FREE_KB=$((512 * 1024))
+
+LOCK_HELD=0
+MUTATING=0
+RB_DIR=""
+OC_MNT=""
+OC_BAK_PLIST=""
+OC_HAD_PNLF=0
+NEW_KC=""
+TARGET_MODE=""
+
+log_err() { echo "$*" >&2; }
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || { log_err "Please run with sudo: sudo $0 $*"; exit 1; }
+}
+
+check_sip_writable() {
+    local sips
+    sips=$(csrutil status 2>/dev/null || true)
+    if printf '%s\n' "$sips" | grep -qE 'status: enabled\.|Filesystem Protections: enabled'; then
+        log_err "ABORT: SIP filesystem protection is enabled; refusing to touch /Library or AuxKC."
+        exit 6
+    fi
+}
+
+check_free_space() {
+    local free_kb
+    free_kb=$(df -k / | awk 'NR==2 {print $4}')
+    if ! [[ "${free_kb:-0}" =~ ^[0-9]+$ ]] || [ "$free_kb" -lt "$MIN_FREE_KB" ]; then
+        log_err "ABORT: insufficient free space on / (${free_kb:-?} KB < ${MIN_FREE_KB} KB)."
+        exit 6
+    fi
+}
+
+acquire_lock() {
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        log_err "ABORT: another legion-gpu-stack operation holds $LOCK_DIR."
+        exit 7
+    fi
+    LOCK_HELD=1
+}
+
+release_lock() {
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        rmdir "$LOCK_DIR" 2>/dev/null || true
+        LOCK_HELD=0
+    fi
+}
+
+unmount_ocboot() {
+    if [ -n "$OC_MNT" ]; then
+        diskutil unmount "$OC_MNT" >/dev/null 2>&1 || umount "$OC_MNT" >/dev/null 2>&1 || true
+        rmdir "$OC_MNT" 2>/dev/null || true
+        OC_MNT=""
+    fi
+}
+
+find_ocboot_dev() {
+    python3 - <<'PY'
+import plistlib, subprocess, sys
+raw = subprocess.check_output(["diskutil", "list", "-plist"])
+data = plistlib.loads(raw)
+hits = []
+for disk in data.get("AllDisksAndPartitions", []):
+    for part in disk.get("Partitions", []):
+        if part.get("VolumeName") == "OCBOOT" and part.get("Content") == "EFI":
+            dev = part.get("DeviceIdentifier")
+            if dev:
+                hits.append(dev)
+if len(hits) != 1:
+    sys.stderr.write(f"ABORT: expected exactly 1 EFI OCBOOT partition, found {len(hits)}: {hits}\n")
+    sys.exit(3)
+print(hits[0])
+PY
+}
+
+mount_ocboot_rw() {
+    local dev mnt
+    dev=$(find_ocboot_dev)
+    mnt=$(mktemp -d /tmp/ocboot-switch.XXXXXX)
+    if ! mount_msdos "/dev/$dev" "$mnt"; then
+        rmdir "$mnt" 2>/dev/null || true
+        log_err "ABORT: failed to mount /dev/$dev"
+        exit 4
+    fi
+    OC_MNT="$mnt"
+}
+
+atomic_sanitize_dgpu_list() {
+    local list_path="$GB_DIR/nvmtl-dgpu.txt"
+    local backup_path="$XE_DIR/nvmtl-dgpu.hybrid.txt"
+    local tmp
+    [ -f "$list_path" ] || return 0
+    grep -Eq '^[[:space:]]*\*[[:space:]]*$' "$list_path" || return 0
+    tmp=$(mktemp "$GB_DIR/.nvmtl-dgpu.XXXXXX") || return 1
+    if [ -f "$backup_path" ] && ! grep -Eq '^[[:space:]]*\*[[:space:]]*$' "$backup_path"; then
+        cat "$backup_path" > "$tmp"
+    else
+        grep -Ev '^[[:space:]]*\*[[:space:]]*$' "$list_path" > "$tmp" || true
+    fi
+    chown root:wheel "$tmp" 2>/dev/null || true
+    chmod 644 "$tmp" && mv -f "$tmp" "$list_path" || { rm -f "$tmp"; return 1; }
+}
+
+snapshot_current_state() {
+    RB_DIR=$(mktemp -d /var/tmp/legion-gpu-stack-rb.XXXXXX)
+    mkdir -p "$RB_DIR/GPUBundles/nvmtl" "$RB_DIR/Extensions" "$RB_DIR/flags"
+    [ -d "$GB_DIR/NVMTLDriver.bundle" ] && ditto "$GB_DIR/NVMTLDriver.bundle" "$RB_DIR/GPUBundles/NVMTLDriver.bundle"
+    [ -d "$GB_DIR/XeMTLDriver.bundle" ] && ditto "$GB_DIR/XeMTLDriver.bundle" "$RB_DIR/GPUBundles/XeMTLDriver.bundle"
+    local f k
+    for f in "${HYBRID_NVMTL_FILES[@]}"; do
+        [ -f "$NVMTL_DIR/$f" ] && cp -p "$NVMTL_DIR/$f" "$RB_DIR/GPUBundles/nvmtl/$f"
+    done
+    [ -f "$GB_DIR/nvmtl-dgpu.txt" ] && cp -p "$GB_DIR/nvmtl-dgpu.txt" "$RB_DIR/GPUBundles/nvmtl-dgpu.txt"
+    for k in NVRM.kext NMTrustList.kext "${HYBRID_EXTRA_KEXTS[@]}"; do
+        [ -d "$EXT_DIR/$k" ] && ditto "$EXT_DIR/$k" "$RB_DIR/Extensions/$k"
+    done
+    [ -f "$KC_PATH" ] && cp -p "$KC_PATH" "$RB_DIR/AuxiliaryKernelExtensions.kc"
+    [ -f "$XE_DIR/hybrid-dgpu-only" ] && cp -p "$XE_DIR/hybrid-dgpu-only" "$RB_DIR/flags/hybrid-dgpu-only"
+    [ -f "$XE_DIR/rtd3-on" ] && cp -p "$XE_DIR/rtd3-on" "$RB_DIR/flags/rtd3-on"
+    [ -f "$PROFILES/.active" ] && cp -p "$PROFILES/.active" "$RB_DIR/.active"
+}
+
+restore_snapshot() {
+    local failed=0 f k
+    [ -n "$RB_DIR" ] && [ -d "$RB_DIR" ] || return 1
+    if [ -d "$RB_DIR/GPUBundles/NVMTLDriver.bundle" ]; then
+        rm -rf "$GB_DIR/NVMTLDriver.bundle"
+        ditto "$RB_DIR/GPUBundles/NVMTLDriver.bundle" "$GB_DIR/NVMTLDriver.bundle" || failed=1
+        chown -R root:wheel "$GB_DIR/NVMTLDriver.bundle" || failed=1
+    fi
+    rm -rf "$GB_DIR/XeMTLDriver.bundle"
+    if [ -d "$RB_DIR/GPUBundles/XeMTLDriver.bundle" ]; then
+        ditto "$RB_DIR/GPUBundles/XeMTLDriver.bundle" "$GB_DIR/XeMTLDriver.bundle" || failed=1
+        chown -R root:wheel "$GB_DIR/XeMTLDriver.bundle" || failed=1
+    fi
+    for f in "${HYBRID_NVMTL_FILES[@]}"; do
+        if [ -f "$RB_DIR/GPUBundles/nvmtl/$f" ]; then
+            cp -p "$RB_DIR/GPUBundles/nvmtl/$f" "$NVMTL_DIR/$f" || failed=1
+        else
+            rm -f "$NVMTL_DIR/$f" || failed=1
+        fi
+    done
+    if [ -f "$RB_DIR/GPUBundles/nvmtl-dgpu.txt" ]; then
+        cp -p "$RB_DIR/GPUBundles/nvmtl-dgpu.txt" "$GB_DIR/nvmtl-dgpu.txt" || failed=1
+    fi
+    for k in NVRM.kext NMTrustList.kext "${HYBRID_EXTRA_KEXTS[@]}"; do
+        rm -rf "$EXT_DIR/$k"
+        if [ -d "$RB_DIR/Extensions/$k" ]; then
+            ditto "$RB_DIR/Extensions/$k" "$EXT_DIR/$k" || failed=1
+            chown -R root:wheel "$EXT_DIR/$k" || failed=1
+        fi
+    done
+    if [ -f "$RB_DIR/AuxiliaryKernelExtensions.kc" ]; then
+        cp -p "$RB_DIR/AuxiliaryKernelExtensions.kc" "$KC_PATH" || failed=1
+    fi
+    for f in hybrid-dgpu-only rtd3-on; do
+        if [ -f "$RB_DIR/flags/$f" ]; then
+            cp -p "$RB_DIR/flags/$f" "$XE_DIR/$f" || failed=1
+        else
+            rm -f "$XE_DIR/$f" || failed=1
+        fi
+    done
+    if [ -f "$RB_DIR/.active" ]; then
+        cp -p "$RB_DIR/.active" "$PROFILES/.active" || failed=1
+    else
+        rm -f "$PROFILES/.active" || failed=1
+    fi
+    if [ -n "$OC_MNT" ] && [ -n "$OC_BAK_PLIST" ] && [ -f "$OC_BAK_PLIST" ]; then
+        cp -f "$OC_BAK_PLIST" "$OC_MNT/EFI/OC/config.plist" || failed=1
+        if [ "$OC_HAD_PNLF" -eq 1 ] && [ -f "$RB_DIR/SSDT-PNLF.aml" ]; then
+            cp -p "$RB_DIR/SSDT-PNLF.aml" "$OC_MNT/EFI/OC/ACPI/SSDT-PNLF.aml" || failed=1
+        elif [ "$OC_HAD_PNLF" -eq 0 ]; then
+            rm -f "$OC_MNT/EFI/OC/ACPI/SSDT-PNLF.aml" || failed=1
+        fi
+        sync
+    fi
+    return "$failed"
+}
+
+on_exit() {
+    local rc=$?
+    set +e
+    [ -n "$NEW_KC" ] && rm -f "$NEW_KC" 2>/dev/null || true
+    if [ "$MUTATING" -eq 1 ] && [ "$rc" -ne 0 ]; then
+        log_err "ERROR (rc=$rc): rolling back previous GPU stack and OCBOOT config..."
+        if restore_snapshot; then
+            log_err "Rollback completed cleanly."
+            rm -rf "$RB_DIR" 2>/dev/null || true
+        else
+            log_err "CRITICAL: rollback incomplete; backup retained at $RB_DIR"
+        fi
+    elif [ -n "$RB_DIR" ] && [ -d "$RB_DIR" ]; then
+        rm -rf "$RB_DIR" 2>/dev/null || true
+    fi
+    unmount_ocboot
+    release_lock
+    exit "$rc"
+}
+
+verify_config_semantics() {
+    local name="$1" cfg="$2"
+    python3 - "$name" "$cfg" <<'PY'
+import plistlib, sys
+mode, cfg_path = sys.argv[1], sys.argv[2]
+with open(cfg_path, "rb") as fh:
+    cfg = plistlib.load(fh)
+guid = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+bargs = set(cfg["NVRAM"]["Add"][guid]["boot-args"].split())
+igpu_dp = cfg.get("DeviceProperties", {}).get("Add", {}).get("PciRoot(0x0)/Pci(0x2,0x0)")
+required_shared = {"-legioncpunopl", "-legioncpusched", "bt-transport-override=0", "nmxaudio=2", "nvrmtgp=1", "nvrmgps=1", "nvrmnvpcf=1"}
+missing_shared = sorted(required_shared - bargs)
+if missing_shared:
+    raise SystemExit(f"ABORT: {mode} config.plist missing required boot-args: {missing_shared}")
+if mode == "discrete":
+    if not (isinstance(igpu_dp, dict) and igpu_dp.get("disable-gpu") is True):
+        raise SystemExit("ABORT: discrete config.plist must set Pci(0x2,0x0) disable-gpu=true")
+    bad = sorted({"xegfx=1", "legionhybrid=arm", "nvrtd3=1"} & bargs)
+    if bad:
+        raise SystemExit(f"ABORT: discrete config.plist has hybrid boot-args: {bad}")
+else:
+    if isinstance(igpu_dp, dict) and igpu_dp.get("disable-gpu") is True:
+        raise SystemExit("ABORT: hybrid config.plist must NOT set disable-gpu=true on Pci(0x2,0x0)")
+    for req in ("legionhybrid=arm", "xegfx=1"):
+        if req not in bargs:
+            raise SystemExit(f"ABORT: hybrid config.plist missing required boot-arg: {req}")
+    acpi_add = [a.get("Path") for a in cfg.get("ACPI", {}).get("Add", []) if a.get("Enabled")]
+    if "SSDT-PNLF.aml" not in acpi_add:
+        raise SystemExit("ABORT: hybrid config.plist missing enabled SSDT-PNLF.aml")
+    patches = [p.get("Comment", "") for p in cfg.get("ACPI", {}).get("Patch", []) if p.get("Enabled")]
+    for tok in ("RSTG", "PWRG", "WAKG"):
+        if not any(tok in c for c in patches):
+            raise SystemExit(f"ABORT: hybrid config.plist missing enabled RP01 {tok} ACPI patch")
+print(f"config.plist semantics OK ({mode})")
+PY
+}
+
+verify_nmtrust_profile() {
+    local name="$1" dir="$2"
+    python3 - "$name" "$dir" "$GB_DIR" <<'PY'
+import os, plistlib, re, subprocess, sys
+from pathlib import Path
+
+mode, prof_dir, live_gb = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+info_path = prof_dir / "Extensions/NMTrustList.kext/Contents/Info.plist"
+pl = plistlib.loads(info_path.read_bytes())
+stored = pl["IOKitPersonalities"]["NMTrustList"]["NMTrustCDHashes"]
+stored_hex = {b.hex() for b in stored}
+if len(stored) != len(stored_hex) or any(len(b) != 20 for b in stored):
+    raise SystemExit(f"ABORT: invalid or duplicate CDHashes in {info_path}")
+
+def is_macho_lib(p: Path) -> bool:
+    out = subprocess.check_output(["/usr/bin/file", "-b", str(p)], text=True, encoding="utf-8")
+    return "Mach-O" in out and ("shared library" in out or "bundle" in out)
+
+def cdhash(p: Path) -> str:
+    proc = subprocess.run(
+        ["/usr/bin/codesign", "-dvvv", "--arch", "x86_64", str(p)],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    m = re.search(r"^CDHash=([0-9a-f]{40})$", proc.stdout + "\n" + proc.stderr, re.M)
+    if not m:
+        raise SystemExit(f"ABORT: missing valid x86_64 CDHash for {p}")
+    return m.group(1)
+
+file_map = {}
+# Shared NVIDIA Vulkan dylibs live in $GB_DIR/nvmtl across both profiles.
+live_nvmtl = live_gb / "nvmtl"
+if live_nvmtl.is_dir():
+    for p in sorted(live_nvmtl.iterdir()):
+        if p.is_file() and not p.is_symlink() and p.name not in ("libvulkan_intel.dylib", "libdrm.2.dylib"):
+            file_map[f"nvmtl/{p.name}"] = p
+
+def add_tree(sub: str):
+    root = prof_dir / "GPUBundles" / sub
+    if not root.is_dir():
+        return
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if d not in ("aircache", "spvcache", "spvcache-xe"))
+        for fn in sorted(fns):
+            p = Path(dp) / fn
+            if p.is_file() and not p.is_symlink():
+                file_map[str(p.relative_to(prof_dir / "GPUBundles"))] = p
+
+add_tree("NVMTLDriver.bundle")
+if mode == "hybrid":
+    add_tree("XeMTLDriver.bundle")
+    add_tree("nvmtl")
+
+disk_hex = {cdhash(p) for p in file_map.values() if is_macho_lib(p)}
+missing = sorted(disk_hex - stored_hex)
+stale = sorted(stored_hex - disk_hex)
+if missing or stale:
+    raise SystemExit(f"ABORT: {mode} NMTrustList CDHash mismatch: missing={missing} stale={stale}")
+print(f"NMTrustList CDHashes OK ({mode}: {len(stored_hex)}/256)")
+PY
+}
+
+verify_manifest_if_present() {
+    local dir="$1"
+    local mf="$dir/manifest.sha256"
+    [ -f "$mf" ] || return 0
+    (cd "$dir" && shasum -a 256 -c "$mf" >/dev/null) || {
+        log_err "ABORT: SHA-256 manifest verification failed for $dir"
+        exit 5
+    }
+    echo "SHA-256 manifest OK ($mf)"
+}
+
+verify_profile_dir() {
+    local name="$1"
+    local dir="$PROFILES/$name"
+    local k f
+    [ -d "$dir/GPUBundles/NVMTLDriver.bundle" ] || { log_err "ABORT: missing $dir/GPUBundles/NVMTLDriver.bundle"; exit 5; }
+    [ -d "$dir/Extensions/NVRM.kext" ] || { log_err "ABORT: missing $dir/Extensions/NVRM.kext"; exit 5; }
+    [ -d "$dir/Extensions/NMTrustList.kext" ] || { log_err "ABORT: missing $dir/Extensions/NMTrustList.kext"; exit 5; }
+    [ -f "$dir/config.plist" ] || { log_err "ABORT: missing $dir/config.plist"; exit 5; }
+    plutil -lint "$dir/config.plist" >/dev/null
+    plutil -lint "$dir/GPUBundles/NVMTLDriver.bundle/Contents/Info.plist" >/dev/null
+    plutil -lint "$dir/Extensions/NVRM.kext/Contents/Info.plist" >/dev/null
+    plutil -lint "$dir/Extensions/NMTrustList.kext/Contents/Info.plist" >/dev/null
+    if [ "$name" = "hybrid" ]; then
+        [ -f "$dir/SSDT-PNLF.aml" ] || { log_err "ABORT: missing hybrid SSDT-PNLF.aml"; exit 5; }
+        [ -d "$dir/GPUBundles/XeMTLDriver.bundle" ] || { log_err "ABORT: missing hybrid XeMTLDriver.bundle"; exit 5; }
+        plutil -lint "$dir/GPUBundles/XeMTLDriver.bundle/Contents/Info.plist" >/dev/null
+        for k in "${HYBRID_EXTRA_KEXTS[@]}"; do
+            [ -d "$dir/Extensions/$k" ] || { log_err "ABORT: missing hybrid $k"; exit 5; }
+            plutil -lint "$dir/Extensions/$k/Contents/Info.plist" >/dev/null
+        done
+        for f in "${HYBRID_NVMTL_FILES[@]}"; do
+            [ -f "$dir/GPUBundles/nvmtl/$f" ] || { log_err "ABORT: missing hybrid nvmtl/$f"; exit 5; }
+        done
+    fi
+    verify_manifest_if_present "$dir"
+    verify_config_semantics "$name" "$dir/config.plist"
+    verify_nmtrust_profile "$name" "$dir"
+}
+
+gen_manifest() {
+    local name="$1"
+    local dir="$PROFILES/$name"
+    [ -d "$dir" ] || { log_err "ABORT: missing $dir"; exit 5; }
+    (cd "$dir" && find . -type f ! -name 'manifest.sha256' | LC_ALL=C sort | xargs shasum -a 256)
+}
+
+detect_installed_stack() {
+    local xe_cnt=0 xe_bundle=0
+    local k
+    for k in "${HYBRID_EXTRA_KEXTS[@]}"; do
+        [ -d "$EXT_DIR/$k" ] && xe_cnt=$((xe_cnt + 1))
+    done
+    [ -d "$GB_DIR/XeMTLDriver.bundle" ] && xe_bundle=1
+    if [ "$xe_cnt" -eq "${#HYBRID_EXTRA_KEXTS[@]}" ] && [ "$xe_bundle" -eq 1 ]; then
+        echo "hybrid"
+    elif [ "$xe_cnt" -eq 0 ] && [ "$xe_bundle" -eq 0 ]; then
+        echo "discrete"
+    else
+        echo "mixed"
+    fi
+}
+
+clear_metal_caches() {
+    local d
+    for d in "$NVMTL_DIR/aircache" "$NVMTL_DIR/spvcache" "$NVMTL_DIR/spvcache-xe"; do
+        if [ -d "$d" ]; then
+            find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+        fi
+    done
+}
+
+verify_auxkc_contents() {
+    local target="$1" kc_file="$2"
+    local inspect_txt id
+    inspect_txt=$(kmutil inspect -a x86_64 -A "$kc_file")
+    for id in "${PRESERVED_KEXT_IDS[@]}"; do
+        if ! printf '%s\n' "$inspect_txt" | grep -Fwq -- "$id"; then
+            log_err "ABORT: rebuilt AuxKC is missing required kext '$id'"
+            return 1
+        fi
+    done
+    if [ "$target" = "hybrid" ]; then
+        for id in "${HYBRID_EXTRA_IDS[@]}"; do
+            if ! printf '%s\n' "$inspect_txt" | grep -Fwq -- "$id"; then
+                log_err "ABORT: hybrid AuxKC is missing '$id'"
+                return 1
+            fi
+        done
+    else
+        for id in "${HYBRID_EXTRA_IDS[@]}"; do
+            if printf '%s\n' "$inspect_txt" | grep -Fwq -- "$id"; then
+                log_err "ABORT: discrete AuxKC unexpectedly contains '$id'"
+                return 1
+            fi
+        done
+    fi
+}
+
+rebuild_auxkc() {
+    local target="$1"
+    NEW_KC="${KC_PATH}.new"
+    rm -f "$NEW_KC"
+    kmutil create -n auxiliary -a x86_64 \
+        --volume-root / \
+        -k /System/Library/Kernels/kernel \
+        -B /System/Library/KernelCollections/BootKernelExtensions.kc \
+        -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
+        --repository "$EXT_DIR" \
+        -A "$NEW_KC" \
+        --allow-missing-kdk \
+        --no-authentication -z
+    verify_auxkc_contents "$target" "$NEW_KC"
+    chown root:wheel "$NEW_KC"
+    chmod 744 "$NEW_KC"
+    mv -f "$NEW_KC" "$KC_PATH"
+    NEW_KC=""
+}
+
+cmd_status() {
+    local nv_sz nv_sha xe_state mux_val actual marker vhda_state lh_state wildcard_warn="no"
+    nv_sz=$(stat -f %z "$GB_DIR/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" 2>/dev/null || echo 0)
+    nv_sha=$(shasum -a 256 "$GB_DIR/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" 2>/dev/null | awk '{print substr($1,1,16)}' || echo "?")
+    [ -d "$GB_DIR/XeMTLDriver.bundle" ] && xe_state="present" || xe_state="removed"
+    mux_val=$(sysctl -n debug.legionhybrid_mux_state 2>/dev/null || echo "0")
+    actual=$(detect_installed_stack)
+    marker=$(cat "$PROFILES/.active" 2>/dev/null || echo "unset")
+    [ -d "$EXT_DIR/VoodooHDA.kext" ] && vhda_state="present" || vhda_state="MISSING"
+    [ -d "$EXT_DIR/LegionHybrid.kext" ] && lh_state="present" || lh_state="MISSING"
+    if [ -f "$GB_DIR/nvmtl-dgpu.txt" ] && grep -Eq '^[[:space:]]*\*[[:space:]]*$' "$GB_DIR/nvmtl-dgpu.txt"; then
+        wildcard_warn="YES (risk in hybrid!)"
+    fi
+
+    echo "=== Legion GPU Stack Profile ==="
+    echo "BIOS MXDS      : $mux_val (1=hybrid, 2=discrete, 0=unknown)"
+    echo "Installed stack: $actual (marker: $marker)"
+    echo "NVMTLDriver    : ${nv_sz} bytes (${nv_sha})"
+    echo "XeMTLDriver    : $xe_state"
+    echo "XeGfx kexts    : $(for k in "${HYBRID_EXTRA_KEXTS[@]}"; do [ -d "$EXT_DIR/$k" ] && printf '%s ' "$k"; done || true)"
+    echo "Preserved kexts: VoodooHDA=$vhda_state LegionHybrid=$lh_state"
+    echo "dgpu wildcard  : $wildcard_warn"
+    echo "Flags          : hybrid-dgpu-only=$([ -e "$XE_DIR/hybrid-dgpu-only" ] && echo yes || echo no) rtd3-on=$([ -e "$XE_DIR/rtd3-on" ] && echo yes || echo no) xeflip-off=$([ -e "$XE_DIR/xeflip-off" ] && echo yes || echo no) autostart-off=$([ -e "$XE_DIR/autostart-off" ] && echo yes || echo no)"
+    if [ "$marker" = "unified" ] && [ "$actual" = "hybrid" ]; then
+        echo "Match verdict  : OK (unified stack supports both BIOS Hybrid MXDS=1 and Discrete MXDS=2)"
+    elif [ "$actual" = "mixed" ]; then
+        echo "Match verdict  : MIXED/CORRUPT — run 'sudo legion-gpu-stack discrete' or 'hybrid' and reboot."
+    elif [ "$mux_val" = "1" ] && [ "$actual" = "discrete" ]; then
+        echo "Match verdict  : MISMATCH — BIOS is Hybrid (MXDS=1) but Discrete stack is installed. Run: sudo legion-gpu-stack hybrid && reboot"
+    elif [ "$mux_val" = "2" ] && [ "$actual" = "hybrid" ]; then
+        echo "Match verdict  : MISMATCH — BIOS is Discrete (MXDS=2) but Hybrid stack is installed. Run: sudo legion-gpu-stack discrete && reboot"
+    elif [ "$mux_val" = "1" ] || [ "$mux_val" = "2" ]; then
+        echo "Match verdict  : OK (BIOS and installed stack match)"
+    else
+        echo "Match verdict  : UNKNOWN (MXDS unavailable)"
+    fi
+    echo "Profiles dir   : $PROFILES"
+}
+
+cmd_check() {
+    local mux_val actual marker
+    mux_val=$(sysctl -n debug.legionhybrid_mux_state 2>/dev/null || echo "0")
+    actual=$(detect_installed_stack)
+    marker=$(cat "$PROFILES/.active" 2>/dev/null || echo "unset")
+    if [ "$marker" = "unified" ] && [ "$actual" = "hybrid" ]; then
+        echo "OK: mux=$mux_val stack=unified"
+        return 0
+    fi
+    if [ "$actual" = "mixed" ]; then
+        echo "MIXED: partial GPU stack detected on disk; repair with 'sudo legion-gpu-stack discrete|hybrid' and reboot."
+        return 11
+    fi
+    if [ "$mux_val" = "1" ] && [ "$actual" = "discrete" ]; then
+        echo "MISMATCH: BIOS=hybrid (MXDS=1), stack=discrete. Run: sudo legion-gpu-stack hybrid && reboot"
+        return 10
+    fi
+    if [ "$mux_val" = "2" ] && [ "$actual" = "hybrid" ]; then
+        echo "MISMATCH: BIOS=discrete (MXDS=2), stack=hybrid. Run: sudo legion-gpu-stack discrete && reboot"
+        return 10
+    fi
+    echo "OK: mux=$mux_val stack=$actual"
+    return 0
+}
+
+cmd_switch() {
+    local target="$1"
+    local dir="$PROFILES/$target"
+    local ts f k
+    TARGET_MODE="$target"
+    need_root "$target"
+    check_sip_writable
+    check_free_space
+    [ -d "$EXT_DIR/VoodooHDA.kext" ] || { log_err "ABORT: $EXT_DIR/VoodooHDA.kext missing before switch."; exit 5; }
+    [ -d "$EXT_DIR/LegionHybrid.kext" ] || { log_err "ABORT: $EXT_DIR/LegionHybrid.kext missing before switch."; exit 5; }
+    verify_profile_dir "$target"
+    # Verify OCBOOT exists uniquely before mutating /Library.
+    find_ocboot_dev >/dev/null
+
+    acquire_lock
+    trap on_exit EXIT INT TERM HUP
+    ts=$(date +%Y%m%d-%H%M%S)
+
+    echo "[0/5] Snapshotting current GPU stack for atomic rollback..."
+    snapshot_current_state
+    MUTATING=1
+
+    echo "[1/5] Switching $GB_DIR -> $target..."
+    rm -rf "$GB_DIR/NVMTLDriver.bundle" "$GB_DIR/XeMTLDriver.bundle"
+    ditto "$dir/GPUBundles/NVMTLDriver.bundle" "$GB_DIR/NVMTLDriver.bundle"
+    chown -R root:wheel "$GB_DIR/NVMTLDriver.bundle"
+    if [ "$target" = "discrete" ]; then
+        for f in "${HYBRID_NVMTL_FILES[@]}"; do
+            rm -f "$NVMTL_DIR/$f"
+        done
+    else
+        ditto "$dir/GPUBundles/XeMTLDriver.bundle" "$GB_DIR/XeMTLDriver.bundle"
+        chown -R root:wheel "$GB_DIR/XeMTLDriver.bundle"
+        for f in "${HYBRID_NVMTL_FILES[@]}"; do
+            cp -f "$dir/GPUBundles/nvmtl/$f" "$NVMTL_DIR/$f"
+            chown root:wheel "$NVMTL_DIR/$f"
+        done
+        chmod 755 "$NVMTL_DIR/libvulkan_intel.dylib" "$NVMTL_DIR/libdrm.2.dylib"
+        chmod 644 "$NVMTL_DIR/intel_icd.json"
+    fi
+    clear_metal_caches
+
+    echo "[2/5] Switching $EXT_DIR -> $target (keeping VoodooHDA & LegionHybrid)..."
+    rm -rf "$EXT_DIR/NVRM.kext" "$EXT_DIR/NMTrustList.kext"
+    ditto "$dir/Extensions/NVRM.kext" "$EXT_DIR/NVRM.kext"
+    ditto "$dir/Extensions/NMTrustList.kext" "$EXT_DIR/NMTrustList.kext"
+    chown -R root:wheel "$EXT_DIR/NVRM.kext" "$EXT_DIR/NMTrustList.kext"
+    chmod -R 755 "$EXT_DIR/NVRM.kext" "$EXT_DIR/NMTrustList.kext"
+    for k in "${HYBRID_EXTRA_KEXTS[@]}"; do
+        rm -rf "$EXT_DIR/$k"
+        if [ "$target" = "hybrid" ]; then
+            ditto "$dir/Extensions/$k" "$EXT_DIR/$k"
+            chown -R root:wheel "$EXT_DIR/$k"
+            chmod -R 755 "$EXT_DIR/$k"
+        fi
+    done
+
+    echo "[3/5] Rebuilding & inspecting AuxiliaryKernelExtensions.kc..."
+    rebuild_auxkc "$target"
+
+    echo "[4/5] Updating OCBOOT EFI/OC/config.plist -> $target..."
+    mount_ocboot_rw
+    OC_BAK_PLIST="$OC_MNT/EFI/OC/config.plist.bak-${ts}"
+    cp -p "$OC_MNT/EFI/OC/config.plist" "$OC_BAK_PLIST"
+    if [ -f "$OC_MNT/EFI/OC/ACPI/SSDT-PNLF.aml" ]; then
+        OC_HAD_PNLF=1
+        cp -p "$OC_MNT/EFI/OC/ACPI/SSDT-PNLF.aml" "$RB_DIR/SSDT-PNLF.aml"
+    fi
+    cp -f "$dir/config.plist" "$OC_MNT/EFI/OC/config.plist"
+    if [ "$target" = "discrete" ]; then
+        rm -f "$OC_MNT/EFI/OC/ACPI/SSDT-PNLF.aml"
+    else
+        cp -f "$dir/SSDT-PNLF.aml" "$OC_MNT/EFI/OC/ACPI/SSDT-PNLF.aml"
+    fi
+    plutil -lint "$OC_MNT/EFI/OC/config.plist"
+    sync
+
+    echo "[5/5] Clearing stale boot-guard NVRAM & flags (preserving xeintelfb-brightness)..."
+    nvram -d "$NVRAM_GUID:nullmoth-nv-starts" 2>/dev/null || true
+    nvram -d "$NVRAM_GUID:nullmoth-ws-loop" 2>/dev/null || true
+    nvram -d xegfx-auto-starts 2>/dev/null || true
+    nvram -d xeintelfb-starts 2>/dev/null || true
+    nvram -d xegfx-auto-pending 2>/dev/null || true
+    rm -f "$XE_DIR/hybrid-dgpu-only"
+    [ "$target" = "discrete" ] && rm -f "$XE_DIR/rtd3-on"
+    atomic_sanitize_dgpu_list
+    printf '%s\n' "$target" > "$PROFILES/.active"
+    chmod 644 "$PROFILES/.active"
+
+    unmount_ocboot
+    MUTATING=0
+    echo "DONE: switched GPU stack to '$target'."
+    if [ "$target" = "hybrid" ]; then
+        echo "Next step: reboot, enter BIOS (F2), set Graphics Mode -> Dynamic/Hybrid Graphics, then boot macOS."
+    else
+        echo "Next step: reboot, enter BIOS (F2), set Graphics Mode -> Discrete Graphics, then boot macOS."
+    fi
+}
+
+case "${1:-status}" in
+status)
+    cmd_status ;;
+check)
+    cmd_check ;;
+verify)
+    if [ -n "${2:-}" ]; then
+        case "$2" in
+            discrete|hybrid) verify_profile_dir "$2" ;;
+            *) log_err "Usage: $0 verify [discrete|hybrid]"; exit 2 ;;
+        esac
+    else
+        verify_profile_dir discrete
+        verify_profile_dir hybrid
+    fi ;;
+gen-manifest)
+    case "${2:-}" in
+        discrete|hybrid) gen_manifest "$2" ;;
+        *) log_err "Usage: $0 gen-manifest <discrete|hybrid>"; exit 2 ;;
+    esac ;;
+switch-auto)
+    mux_now=$(sysctl -n debug.legionhybrid_mux_state 2>/dev/null || echo "0")
+    case "$mux_now" in
+        1) cmd_switch hybrid ;;
+        2) cmd_switch discrete ;;
+        *) log_err "ABORT: BIOS MXDS is unknown ($mux_now); specify 'discrete' or 'hybrid' explicitly."; exit 8 ;;
+    esac ;;
+discrete|hybrid)
+    cmd_switch "$1" ;;
+*)
+    log_err "Usage: $0 status | check | verify [discrete|hybrid] | gen-manifest <discrete|hybrid> | switch-auto | discrete | hybrid"
+    exit 2 ;;
+esac

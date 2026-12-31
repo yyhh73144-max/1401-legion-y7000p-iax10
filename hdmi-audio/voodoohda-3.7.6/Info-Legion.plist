@@ -35,7 +35,7 @@
 			<key>CFBundleIdentifier</key>
 			<string>org.voodoo.driver.VoodooHDA</string>
 			<key>Comment</key>
-			<string>VoodooHDA 3.7.6 Legion Hybrid for Y7000P IAX10: 8086:7f50 + XeGfx CGCTL/extdpAudioWake + ALC287 Layout 13 + coherent DMA + linear volume without EAPD toggle</string>
+			<string>VoodooHDA 3.7.6 Legion Unified for Y7000P IAX10: 8086:7f50 + XeGfx CGCTL/extdpAudioWake + ALC287 Layout 13 + InhibitCache + Rec=0 + 256/256 latency</string>
 			<key>DisableInputMonitor</key>
 			<true/>
 			<key>IOClass</key>
@@ -49,7 +49,7 @@
 			<key>IOUserClientClass</key>
 			<string>VoodooHDAUserClient</string>
 			<key>InhibitCache</key>
-			<false/>
+			<true/>
 			<key>LayoutId</key>
 			<integer>13</integer>
 			<key>MixerValues</key>
@@ -65,7 +65,7 @@
 				<key>PCM</key>
 				<integer>100</integer>
 				<key>Rec</key>
-				<integer>50</integer>
+				<integer>0</integer>
 				<key>Speaker</key>
 				<integer>0</integer>
 				<key>iGain</key>

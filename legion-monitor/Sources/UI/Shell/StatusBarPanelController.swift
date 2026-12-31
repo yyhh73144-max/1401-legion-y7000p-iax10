@@ -84,17 +84,18 @@ final class StatusBarPanelController {
         hostingView.rootView = AnyView(rootView)
     }
 
-    func maxAvailablePanelHeight(relativeTo anchor: NSStatusBarButton) -> CGFloat {
+    func maxAvailablePanelHeight(relativeTo anchor: NSStatusBarButton, subRect: NSRect? = nil) -> CGFloat {
         let screen = anchor.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
         guard let visible = screen?.visibleFrame else { return 560 }
-        let topY = anchorScreenRect(anchor).minY - Self.menuBarGap
+        let topY = anchorScreenRect(anchor, subRect: subRect).minY - Self.menuBarGap
         let clampedTop = min(topY, visible.maxY - Self.menuBarGap)
         return max(280, clampedTop - visible.minY - Self.screenEdgeMargin)
     }
 
-    func show(relativeTo anchor: NSStatusBarButton) {
+    func show(relativeTo anchor: NSStatusBarButton, subRect: NSRect? = nil) {
+        let wasShown = isShown
         activeAnchorButton = anchor
-        let anchorRect = anchorScreenRect(anchor)
+        let anchorRect = anchorScreenRect(anchor, subRect: subRect)
         let screen = anchor.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
@@ -102,9 +103,15 @@ final class StatusBarPanelController {
         anchoredTopY = min(anchorRect.minY - Self.menuBarGap, visible.maxY - Self.menuBarGap)
         anchoredCenterX = anchorRect.midX
 
-        let fitted = measureDesiredHeight(maxHeight: maxAvailablePanelHeight(relativeTo: anchor))
+        let fitted = measureDesiredHeight(maxHeight: maxAvailablePanelHeight(relativeTo: anchor, subRect: subRect))
         currentHeight = fitted
         contentHeightKey = fitted
+        if wasShown {
+            // 切换不同菜单栏图标时原地平滑重锚定，避免闪断或归零重播。
+            applyAnchoredFrame(height: fitted, visible: visible, animated: true)
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
         applyAnchoredFrame(height: fitted, visible: visible, animated: false)
 
         // 使用 nonactivatingPanel 时不再调用 NSApp.activate，避免点击菜单栏图标误把后台主窗口呼出到前台。
@@ -149,9 +156,10 @@ final class StatusBarPanelController {
         onClose?()
     }
 
-    private func anchorScreenRect(_ anchor: NSStatusBarButton) -> NSRect {
+    private func anchorScreenRect(_ anchor: NSStatusBarButton, subRect: NSRect? = nil) -> NSRect {
         guard let win = anchor.window else { return .zero }
-        let inWindow = anchor.convert(anchor.bounds, to: nil)
+        let targetBounds = subRect ?? anchor.bounds
+        let inWindow = anchor.convert(targetBounds, to: nil)
         return win.convertToScreen(inWindow)
     }
 

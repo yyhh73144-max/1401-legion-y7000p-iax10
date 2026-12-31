@@ -43,20 +43,69 @@ final class LayoutViewModel: ObservableObject {
 
     func setShowMenuBarPercent(_ show: Bool) {
         guard config.showMenuBarPercent != show else { return }
-        mutate { $0.showMenuBarPercent = show }
+        mutate { cfg in
+            cfg.showMenuBarPercent = show
+            if let idx = cfg.menuBarItemConfigs.firstIndex(where: { $0.kind == .battery }) {
+                cfg.menuBarItemConfigs[idx].showValue = show
+            }
+        }
+    }
+
+    func setSeparateMenuBarItems(_ separate: Bool) {
+        guard config.separateMenuBarItems != separate else { return }
+        mutate { $0.separateMenuBarItems = separate }
+    }
+
+    var enabledMenuBarConfigs: [MenuBarItemConfig] {
+        let enabled = config.menuBarItemConfigs.filter(\.enabled)
+        return enabled.isEmpty ? [MenuBarItemConfig.defaultConfig(for: .battery)] : enabled
     }
 
     func toggleMenuBarItem(_ item: MenuBarItemKind) {
         mutate { cfg in
-            if let idx = cfg.menuBarItems.firstIndex(of: item) {
-                guard cfg.menuBarItems.count > 1 else { return }
-                cfg.menuBarItems.remove(at: idx)
-            } else {
-                cfg.menuBarItems.append(item)
-                cfg.menuBarItems.sort {
-                    (MenuBarItemKind.allCases.firstIndex(of: $0) ?? 0) < (MenuBarItemKind.allCases.firstIndex(of: $1) ?? 0)
-                }
+            guard let idx = cfg.menuBarItemConfigs.firstIndex(where: { $0.kind == item }) else { return }
+            let enabledCount = cfg.menuBarItemConfigs.filter(\.enabled).count
+            if cfg.menuBarItemConfigs[idx].enabled && enabledCount <= 1 {
+                return
             }
+            cfg.menuBarItemConfigs[idx].enabled.toggle()
+            cfg.menuBarItems = cfg.menuBarItemConfigs.filter(\.enabled).map(\.kind)
+        }
+    }
+
+    func updateMenuBarItemConfig(_ kind: MenuBarItemKind, _ update: (inout MenuBarItemConfig) -> Void) {
+        mutate { cfg in
+            guard let idx = cfg.menuBarItemConfigs.firstIndex(where: { $0.kind == kind }) else { return }
+            let wasEnabled = cfg.menuBarItemConfigs[idx].enabled
+            update(&cfg.menuBarItemConfigs[idx])
+            if wasEnabled && !cfg.menuBarItemConfigs[idx].enabled && cfg.menuBarItemConfigs.filter(\.enabled).isEmpty {
+                cfg.menuBarItemConfigs[idx].enabled = true
+            }
+            cfg.menuBarItemConfigs[idx].historyPoints = min(max(cfg.menuBarItemConfigs[idx].historyPoints, 12), 48)
+            if kind == .battery {
+                cfg.showMenuBarPercent = cfg.menuBarItemConfigs[idx].showValue
+            }
+            cfg.menuBarItems = cfg.menuBarItemConfigs.filter(\.enabled).map(\.kind)
+        }
+    }
+
+    func moveMenuBarItem(_ kind: MenuBarItemKind, offset: Int) {
+        mutate { cfg in
+            guard let idx = cfg.menuBarItemConfigs.firstIndex(where: { $0.kind == kind }) else { return }
+            let target = idx + offset
+            guard cfg.menuBarItemConfigs.indices.contains(target) else { return }
+            let item = cfg.menuBarItemConfigs.remove(at: idx)
+            cfg.menuBarItemConfigs.insert(item, at: target)
+            cfg.menuBarItems = cfg.menuBarItemConfigs.filter(\.enabled).map(\.kind)
+        }
+    }
+
+    func resetMenuBarItems() {
+        mutate { cfg in
+            cfg.menuBarItemConfigs = MenuBarItemConfig.makeDefaultList()
+            cfg.menuBarItems = cfg.menuBarItemConfigs.filter(\.enabled).map(\.kind)
+            cfg.separateMenuBarItems = false
+            cfg.showMenuBarPercent = true
         }
     }
 

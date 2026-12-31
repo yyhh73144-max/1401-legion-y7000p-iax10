@@ -30,10 +30,12 @@ struct SegmentedPillPicker<Option: Identifiable & Hashable>: View {
                         Text(label(option))
                             .font(.system(size: compact ? 11 : 11.5, weight: isSelected ? .semibold : .medium))
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(isSelected ? .white : .secondary)
                     .padding(.horizontal, compact ? 9 : 11)
                     .padding(.vertical, compact ? 4 : 5.5)
+                    .fixedSize(horizontal: true, vertical: false)
                     .background {
                         if isSelected {
                             Capsule(style: .continuous)

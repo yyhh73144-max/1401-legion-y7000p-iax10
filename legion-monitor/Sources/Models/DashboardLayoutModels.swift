@@ -160,9 +160,11 @@ struct AppLayoutConfig: Codable, Equatable, Sendable {
     var customTabs: [CustomTabGroup]
     var popoverWidgets: [PopoverWidgetConfig]
     var menuBarItems: [MenuBarItemKind]
+    var menuBarItemConfigs: [MenuBarItemConfig]
+    var separateMenuBarItems: Bool
     var showMenuBarPercent: Bool
 
-    static let currentVersion = 3
+    static let currentVersion = 4
     static let defaultSidebarWidth: Double = 220
     static let sidebarWidthRange: ClosedRange<Double> = 172...320
 
@@ -177,7 +179,9 @@ struct AppLayoutConfig: Codable, Equatable, Sendable {
         hiddenBuiltinTabs: [BuiltinPage],
         customTabs: [CustomTabGroup],
         popoverWidgets: [PopoverWidgetConfig] = PopoverWidgetConfig.makeDefaultList(),
-        menuBarItems: [MenuBarItemKind] = [.battery],
+        menuBarItems: [MenuBarItemKind]? = nil,
+        menuBarItemConfigs: [MenuBarItemConfig] = MenuBarItemConfig.makeDefaultList(),
+        separateMenuBarItems: Bool = false,
         showMenuBarPercent: Bool
     ) {
         self.version = version
@@ -190,7 +194,11 @@ struct AppLayoutConfig: Codable, Equatable, Sendable {
         self.hiddenBuiltinTabs = hiddenBuiltinTabs
         self.customTabs = customTabs
         self.popoverWidgets = popoverWidgets
-        self.menuBarItems = menuBarItems.isEmpty ? [.battery] : menuBarItems
+        let normalizedConfigs = MenuBarItemConfig.normalized(menuBarItemConfigs)
+        self.menuBarItemConfigs = normalizedConfigs
+        let derived = normalizedConfigs.filter(\.enabled).map(\.kind)
+        self.menuBarItems = (menuBarItems.flatMap { $0.isEmpty ? nil : $0 }) ?? (derived.isEmpty ? [.battery] : derived)
+        self.separateMenuBarItems = separateMenuBarItems
         self.showMenuBarPercent = showMenuBarPercent
     }
 
@@ -208,8 +216,17 @@ struct AppLayoutConfig: Codable, Equatable, Sendable {
         hiddenBuiltinTabs = try container.decodeIfPresent([BuiltinPage].self, forKey: .hiddenBuiltinTabs) ?? defaults.hiddenBuiltinTabs
         customTabs = try container.decodeIfPresent([CustomTabGroup].self, forKey: .customTabs) ?? defaults.customTabs
         popoverWidgets = try container.decodeIfPresent([PopoverWidgetConfig].self, forKey: .popoverWidgets) ?? defaults.popoverWidgets
-        let decodedMenu = try container.decodeIfPresent([MenuBarItemKind].self, forKey: .menuBarItems) ?? defaults.menuBarItems
-        menuBarItems = decodedMenu.isEmpty ? [.battery] : decodedMenu
+        // v4 引入独立可定制菜单栏项；旧版无 menuBarItemConfigs 时默认启用常用指标 suite。
+        if let decodedConfigs = try container.decodeIfPresent([MenuBarItemConfig].self, forKey: .menuBarItemConfigs) {
+            let normalizedConfigs = MenuBarItemConfig.normalized(decodedConfigs)
+            menuBarItemConfigs = normalizedConfigs
+            let enabledKinds = normalizedConfigs.filter(\.enabled).map(\.kind)
+            menuBarItems = enabledKinds.isEmpty ? [.battery] : enabledKinds
+        } else {
+            menuBarItemConfigs = MenuBarItemConfig.makeDefaultList()
+            menuBarItems = menuBarItemConfigs.filter(\.enabled).map(\.kind)
+        }
+        separateMenuBarItems = try container.decodeIfPresent(Bool.self, forKey: .separateMenuBarItems) ?? false
         showMenuBarPercent = try container.decodeIfPresent(Bool.self, forKey: .showMenuBarPercent) ?? defaults.showMenuBarPercent
     }
 
@@ -236,7 +253,8 @@ struct AppLayoutConfig: Codable, Equatable, Sendable {
             hiddenBuiltinTabs: [],
             customTabs: [],
             popoverWidgets: PopoverWidgetConfig.makeDefaultList(),
-            menuBarItems: [.battery],
+            menuBarItemConfigs: MenuBarItemConfig.makeDefaultList(),
+            separateMenuBarItems: false,
             showMenuBarPercent: true
         )
     }

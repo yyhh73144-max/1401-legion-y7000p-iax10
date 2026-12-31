@@ -11,11 +11,130 @@ index 947b5e2..1577058 100644
  KMOD = os.path.join(SRC, "drm-kmod")
  LKPI = os.path.join(SRC, "freebsd/sys/compat/linuxkpi")
  ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+diff --git a/kext/Info.plist b/kext/Info.plist
+index 8329cea..fa11889 100644
+--- a/kext/Info.plist
++++ b/kext/Info.plist
+@@ -36,6 +36,8 @@
+ 	<dict>
+ 		<key>com.apple.driver.AppleACPIPlatform</key>
+ 		<string>6.1</string>
++		<key>com.apple.iokit.IOACPIFamily</key>
++		<string>1.0.0d1</string>
+ 		<key>com.apple.iokit.IOPCIFamily</key>
+ 		<string>1.0.0</string>
+ 		<key>com.apple.kpi.bsd</key>
 diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
-index 3e67776..f9e5c8b 100644
+index 3e67776..866b64c 100644
 --- a/plugin/NVMTLDevice.m
 +++ b/plugin/NVMTLDevice.m
-@@ -1705,7 +1705,7 @@ static BOOL nvmtl_ws_is_capture_surface(IOSurfaceRef surf, size_t w, size_t h, i
+@@ -526,7 +526,8 @@ static bool nvmtl_xeenc_register(void)
+ static bool nvmtl_xedec_register(void);
+ static bool nvmtl_xeenc_register(void);
+ static bool nvmtl_has_nvaccel(void);
+-static bool nvmtl_app_wants_dgpu(const char *me);
++static bool nvmtl_is_system_apple_binary(const char *me);
++static bool nvmtl_app_wants_dgpu_ex(const char *me, bool allow_wildcard);
+ static bool nvmtl_prefer_dgpu_video(const char *me)
+ {
+     const char *force_xe = getenv("SIDECARFIX_FORCE_XE");
+@@ -539,12 +540,32 @@ static bool nvmtl_prefer_dgpu_video(const char *me)
+             return true;
+     }
+     if (!nvmtl_has_nvaccel()) return false;
+-    return nvmtl_app_wants_dgpu(me);
++    return nvmtl_app_wants_dgpu_ex(me, !nvmtl_is_system_apple_binary(me));
+ }
+ 
++#ifdef XEMTL_BUNDLE
++/* Inert in BIOS Discrete (MXDS=2) so XeMTLDriver never competes with NVMTLDriver. Fails open to Hybrid. */
++static bool xemtl_is_bios_discrete(void)
++{
++    int mux = 0;
++    size_t len = sizeof mux;
++    if (sysctlbyname("debug.legionhybrid_mux_state", &mux, &len, NULL, 0) == 0) {
++        if (mux == 2) return true;
++        if (mux == 1) return false;
++    }
++    io_service_t xfb = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XeGfxIntelFramebuffer"));
++    if (xfb) { IOObjectRelease(xfb); return false; }
++    io_service_t nvfb = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVRMNVDAFramebuffer"));
++    if (nvfb) { IOObjectRelease(nvfb); return true; }
++    return false;
++}
++#endif
+ static bool nvmtl_gpu_env_allows(uint16_t vendor);
+ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
+ {
++#ifdef XEMTL_BUNDLE
++    if (xemtl_is_bios_discrete()) return;
++#endif
+     const char *me = getprogname();
+     bool is_dec = nvmtl_is_decode_service(me);
+     bool is_enc = nvmtl_is_encode_service(me);
+@@ -665,7 +686,7 @@ static bool nvmtl_angle_chrome_family(void)
+ #include <mach-o/dyld.h>
+ #include <mach-o/loader.h>
+ #include <limits.h>
+-static bool nvmtl_app_wants_dgpu(const char *me)
++static bool nvmtl_app_wants_dgpu_ex(const char *me, bool allow_wildcard)
+ {
+     if (!me || !*me) return false;
+     FILE *f = fopen("/Library/GPUBundles/nvmtl-dgpu.txt", "r");
+@@ -684,7 +705,7 @@ static bool nvmtl_app_wants_dgpu(const char *me)
+         if (!*s || *s == '#') continue;
+         size_t len = strlen(s);
+         while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = 0;
+-        if (!strcmp(s, "*") || !strcmp(s, me)) { match = true; break; }
++        if ((allow_wildcard && !strcmp(s, "*")) || !strcmp(s, me)) { match = true; break; }
+         while (len > 1 && s[len - 1] == '/') s[--len] = 0;
+         if (have_exe && len > 4 && strcasecmp(s + len - 4, ".app") == 0) {
+             if (s[0] == '/') {
+@@ -811,8 +832,18 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
+     if (!me || !strcmp(me, "WindowServer")) return true;
+     bool nv_headless = false;
+     if (!nvmtl_hybrid_state(&nv_headless)) return true;
+-    const bool wants_dgpu = nvmtl_app_wants_dgpu(me);
+     const bool uses_gl = nvmtl_process_uses_opengl();
++    // Wildcard "*" must never route /System/, /usr/libexec/, or /usr/sbin/ login/UI daemons onto a headless dGPU.
++    const bool is_sys = nvmtl_is_system_apple_binary(me);
++    const bool wants_dgpu = nvmtl_app_wants_dgpu_ex(me, !is_sys);
++    if (is_sys && !uses_gl) {
++        if (wants_dgpu && nv_headless && !strcmp(me, "avconferenced") &&
++            access("/Library/XeGfx/desktop/rtd3-on", F_OK) == 0 &&
++            access("/tmp/xegfx-sidecar-on", F_OK) != 0) {
++            return vendor == 0x8086;
++        }
++        return wants_dgpu ? (vendor == 0x10de) : (vendor == 0x8086);
++    }
+     // AppleMetalOpenGLRenderer (gldChoosePixelFormat) calls _gldCreateDevice on every online display's
+     // IOAccelerator and dereferences 0x80244(out_dev) without a NULL check. When both displays are online
+     // (!nv_headless), expose both GPUs only to OpenGL-using processes (defaulting all other apps to Intel
+@@ -826,6 +857,7 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
+ #ifdef XEMTL_BUNDLE
+ __attribute__((constructor)) static void xemtl_sidecar_shim_autoload(void)
+ {
++    if (xemtl_is_bios_discrete()) return;
+     const char *dis = getenv("SIDECARFIX_DISABLE");
+     if (dis && !strcmp(dis, "1")) return;
+     const char *me = getprogname();
+@@ -855,6 +887,7 @@ static bool nvmtl_process_is_allowed(uint16_t vendor)
+     const char *me = getprogname();
+     if (!me) return false;
+ #ifdef XEMTL_BUNDLE
++    if (xemtl_is_bios_discrete()) return false;
+     if (vendor != 0x8086) {
+         nvlog("  XeMTLDriver skips non-Intel vendor %04x", vendor);
+         return false;
+@@ -971,6 +1004,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
+ }
+ + (instancetype)allocWithZone:(struct _NSZone *)zone {
+ #ifdef XEMTL_BUNDLE
++    if (xemtl_is_bios_discrete()) return nil;
+     const uint16_t bundle_vendor = 0x8086;
+ #else
+     const uint16_t bundle_vendor = nvmtl_has_nvaccel() ? 0x10de : 0;
+@@ -1705,7 +1739,7 @@ static BOOL nvmtl_ws_is_capture_surface(IOSurfaceRef surf, size_t w, size_t h, i
      if (access("/Library/GPUBundles/nocaptile4", F_OK) == 0) return NO;
      if (IOSurfaceGetPlaneCount(surf) > 1 || IOSurfaceGetPixelFormat(surf) != 0x42475241u) return NO;
      if (nvmtl_ws_is_scanout((uint32_t)IOSurfaceGetID(surf))) return NO;
@@ -47,6 +166,18 @@ index 48d59b5..8e91dc0 100644
          void *library = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
          if (!library) { nvlog("library: in-memory bitcode reader unavailable: %s", dlerror()); return; }
  #define NV_LLVM_LOAD(name) do { nv##name = (void *)dlsym(library, #name); if (!nv##name) { nvlog("library: bitcode reader missing " #name); return; } } while (0)
+diff --git a/plugin/XeMTLPrefix.h b/plugin/XeMTLPrefix.h
+index 5db5ad0..eafeab7 100644
+--- a/plugin/XeMTLPrefix.h
++++ b/plugin/XeMTLPrefix.h
+@@ -24,6 +24,7 @@
+ #define NVMTLAccelerationStructure XeMTLAccelerationStructure
+ #define NVMTLAccelerationStructureCommandEncoder XeMTLAccelerationStructureCommandEncoder
+ #define NVMTLAirDigest XeMTLAirDigest
++#define NVMTLAppSurfaceHolds XeMTLAppSurfaceHolds
+ #define NVMTLArgument XeMTLArgument
+ #define NVMTLArgumentEncoder XeMTLArgumentEncoder
+ #define NVMTLBinaryArchive XeMTLBinaryArchive
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
 index 0c70ac1..5d77f59 100644
 --- a/plugin/nvmtl_vk.c
@@ -231,6 +362,87 @@ index bf20596..dc9f012 100644
  
 +void device_find_child(void) { xg_unimpl("device_find_child"); }
  void vt_fb_postswitch(void) { xg_unimpl("vt_fb_postswitch"); }
+diff --git a/shim/src/xnu/xg_kext.cpp b/shim/src/xnu/xg_kext.cpp
+index 4832089..93baf8f 100644
+--- a/shim/src/xnu/xg_kext.cpp
++++ b/shim/src/xnu/xg_kext.cpp
+@@ -11,6 +11,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IONVRAM.h>
++#include <IOKit/acpi/IOACPIPlatformDevice.h>
+ #include <IOKit/pci/IOPCIDevice.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
+ #include <architecture/i386/pio.h>
+@@ -347,6 +348,29 @@ xg_auto_boot_worker(thread_call_param_t, thread_call_param_t)
+ 	}
+ }
+ 
++/* Read-only ACPI MXDS(0) probe matching LegionHybrid; fails open to Hybrid if unavailable. */
++static bool
++xg_is_bios_discrete(void)
++{
++	IORegistryEntry *e = IORegistryEntry::fromPath(
++	    "IOACPIPlane:/_SB/PC00/RP01@60000/PXSX@0/EDP1@8000a450");
++	if (!e)
++		return false;
++	bool discrete = false;
++	if (IOACPIPlatformDevice *edp = OSDynamicCast(IOACPIPlatformDevice, e)) {
++		OSObject *arg = OSNumber::withNumber(0ull, 32);
++		OSObject *res = nullptr;
++		if (arg && edp->evaluateObject("MXDS", &res, &arg, 1) == kIOReturnSuccess) {
++			if (OSNumber *n = OSDynamicCast(OSNumber, res))
++				discrete = ((n->unsigned32BitValue() & 0x3u) == 2u);
++		}
++		if (res) res->release();
++		if (arg) arg->release();
++	}
++	e->release();
++	return discrete;
++}
++
+ bool
+ XeGfxResident::start(IOService *provider)
+ {
+@@ -354,6 +378,10 @@ XeGfxResident::start(IOService *provider)
+ 		return false;
+ 	gResident = this;
+ 	registerService();
++	if (xg_is_bios_discrete()) {
++		IOLog("XeGfx: BIOS Discrete mode (MXDS=2): staying inert (no auto-boot, no xegfx-auto-starts bump)\n");
++		return true;
++	}
+ 	int autoEn = 0, autoOff = 0, safeMode = 0;
+ 	if (PE_parse_boot_argn("xegfx", &autoEn, sizeof autoEn) && autoEn == 1 &&
+ 	    !PE_parse_boot_argn("-xegfxoff", &autoOff, sizeof autoOff) &&
+@@ -379,6 +407,8 @@ XeGfxResident::start(IOService *provider)
+ void
+ XeGfxResident::ensurePmJoined(void)
+ {
++	if (xg_is_bios_discrete())
++		return;
+ 	int allowSleep = 0;
+ 	if (!PE_parse_boot_argn("xeintelfbsleep", &allowSleep, sizeof allowSleep) || allowSleep != 1)
+ 		return;
+@@ -1148,7 +1178,8 @@ static int gMuxLastErr = 0;
+ static int
+ xegfx_mux_status_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-	int v = xg_i915_display_mux_status();
++	/* Never walk uninitialized LinuxKPI PCI list before stage 4 completes (avoids NULL+0x2e panic on sysctl -a). */
++	int v = (gStage < 4 || gRunning != 0 || gAutoBootActive != 0) ? 0 : xg_i915_display_mux_status();
+ 	return SYSCTL_OUT(req, &v, sizeof(v));
+ }
+ static int
+@@ -1163,6 +1194,8 @@ xegfx_mux_op_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ 		IOLog("XeGfx: xegfx_mux_op=%d refused (boot with xegfxmux=arm)\n", v);
+ 		return EPERM;
+ 	}
++	if (gStage < 4 || gRunning != 0 || gAutoBootActive != 0)
++		return EAGAIN;
+ 	int rc;
+ 	if (v == 1)
+ 		rc = xg_i915_display_mux_teardown();
 diff --git a/tools/kpi_split.py b/tools/kpi_split.py
 index 4e83167..b087f0c 100644
 --- a/tools/kpi_split.py
@@ -472,3 +684,63 @@ index 4902162..6a6d8ab 100644
  +            errno = ENOMEM;
  +            return -1;
  +        }
+diff --git a/xkpi/src/i915/xg_display_extdp.c b/xkpi/src/i915/xg_display_extdp.c
+index 7a64b7c..70ccf41 100644
+--- a/xkpi/src/i915/xg_display_extdp.c
++++ b/xkpi/src/i915/xg_display_extdp.c
+@@ -45,11 +45,15 @@ xg_i915_extdp_set_opts(const struct xg_extdp_opts *opt)
+ 		g_ext_opts = *opt;
+ }
+ 
++extern int xg_drm_attached(void);
++
+ static struct drm_i915_private *
+ xg_ext_find_i915(struct pci_dev **pdevp)
+ {
+ 	struct pci_dev *pdev = NULL;
+ 
++	if (!xg_drm_attached())
++		return NULL;
+ 	while ((pdev = lkpi_pci_get_device(PCI_VENDOR_ID_INTEL, PCI_ANY_ID, pdev)) != NULL) {
+ 		if (pdev_to_i915(pdev) != NULL) {
+ 			*pdevp = pdev;
+diff --git a/xkpi/src/i915/xg_display_s3.c b/xkpi/src/i915/xg_display_s3.c
+index 00fd7f7..e3b8c26 100644
+--- a/xkpi/src/i915/xg_display_s3.c
++++ b/xkpi/src/i915/xg_display_s3.c
+@@ -265,11 +265,15 @@ static int d_wait_mask(volatile u8 *mmio, u32 off, u32 mask, u32 want, int timeo
+ 	return -ETIMEDOUT;
+ }
+ 
++extern int xg_drm_attached(void);
++
+ static struct drm_i915_private *
+ xg_disp_find_i915(struct pci_dev **pdevp)
+ {
+ 	struct pci_dev *pdev = NULL;
+ 
++	if (!xg_drm_attached())
++		return NULL;
+ 	while ((pdev = lkpi_pci_get_device(PCI_VENDOR_ID_INTEL, PCI_ANY_ID, pdev)) != NULL) {
+ 		if (pdev_to_i915(pdev) != NULL) {
+ 			*pdevp = pdev;
+diff --git a/xkpi/src/i915/xg_i915_exec.c b/xkpi/src/i915/xg_i915_exec.c
+index 2bf6c5b..8869075 100644
+--- a/xkpi/src/i915/xg_i915_exec.c
++++ b/xkpi/src/i915/xg_i915_exec.c
+@@ -25,11 +25,15 @@
+ 
+ #include "xg_i915.h"
+ 
++extern int xg_drm_attached(void);
++
+ static struct drm_i915_private *
+ xg_i915_find(struct pci_dev **pdevp)
+ {
+ 	struct pci_dev *pdev = NULL;
+ 
++	if (!xg_drm_attached())
++		return (NULL);
+ 	while ((pdev = lkpi_pci_get_device(PCI_VENDOR_ID_INTEL, PCI_ANY_ID, pdev)) != NULL)
+ 		if (pdev_to_i915(pdev) != NULL) {
+ 			*pdevp = pdev;

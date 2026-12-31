@@ -23,9 +23,11 @@ struct StatusPillView: View {
                 .monospacedDigit()
                 .foregroundStyle(tint)
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3.5)
+        .fixedSize(horizontal: true, vertical: false)
         .background(
             Capsule(style: .continuous)
                 .fill(tint.opacity(0.12))

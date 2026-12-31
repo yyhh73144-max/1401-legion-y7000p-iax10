@@ -77,11 +77,15 @@ struct PerformancePageView: View {
                     Text(kind.displayTitle(isDualGpu: isDualGpu))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 4)
                     Text(railPrimaryValue(for: kind))
                         .font(.system(size: 12, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(accent)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .contentTransition(.numericText())
                 }
 
@@ -245,7 +249,7 @@ struct PerformancePageView: View {
                     .frame(height: 195)
                 }
 
-                GlassCardView(title: "CPU 核心频率 (APERF/MPERF)", subtitle: "非 root 实时硬件计数器", symbolName: "speedometer", accent: MonitorTheme.Colors.pCore) {
+                GlassCardView(title: "核心频率", subtitle: "APERF/MPERF", symbolName: "speedometer", accent: MonitorTheme.Colors.pCore) {
                     SparklineChartView(
                         series: freqSeries,
                         yDomain: 0.5...5.6,
@@ -258,7 +262,7 @@ struct PerformancePageView: View {
                 }
             }
 
-            GlassCardView(title: "逐核心实时负载与频率", subtitle: "依据 LegionCpuPower favoured/avoid 掩码标识 P/E 核", symbolName: "square.grid.3x3.fill", accent: MonitorTheme.Colors.pCore) {
+            GlassCardView(title: "逐核负载", subtitle: "P/E 核分布", symbolName: "square.grid.3x3.fill", accent: MonitorTheme.Colors.pCore) {
                 CoreHeatmapGridView(cores: cpu?.cores ?? [], compact: false)
             }
 
@@ -653,6 +657,12 @@ struct PerformancePageView: View {
             }
             if let hybrid = latest?.gpu.hybrid {
                 let watts = Formatters.watts(latest?.gpu.powerWatts)
+                if hybrid.dgpuPowerState == .bootFallback {
+                    return "RTX 5060 · \(hybrid.biosMode == .discrete ? "BIOS 独显" : "驱动回退")"
+                }
+                if hybrid.biosMode == .discrete {
+                    return "RTX 5060 · \(watts) · BIOS 独显"
+                }
                 return "RTX 5060 · \(watts) · \(hybrid.dgpuHeadless ? "无头卸载" : "外接直出")"
             }
             return String(format: "RTX 5060 · Flip %.0f fps", latest?.gpu.flipsPerSecond ?? 0)

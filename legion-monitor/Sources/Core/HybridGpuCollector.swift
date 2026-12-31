@@ -4,7 +4,9 @@ import IOKit
 /// 采集 Intel Xe-LPG 核显运行状态与 LegionHybrid 独显电源/分流配置，供双显状态展示与切换复用。
 final class HybridGpuCollector: @unchecked Sendable {
     static let dgpuListPath = "/Library/GPUBundles/nvmtl-dgpu.txt"
+    static let dgpuListBackupPath = "/Library/XeGfx/desktop/nvmtl-dgpu.hybrid.txt"
     static let autoOffFlagPath = "/Library/XeGfx/desktop/hybrid-auto-off"
+    static let dgpuOnlyFlagPath = "/Library/XeGfx/desktop/hybrid-dgpu-only"
     private static let fallbackIgpuName = "Intel Arrow Lake Xe-LPG"
 
     private let cachedIgpuInfo: (name: String, vramBytes: Int64)
@@ -22,9 +24,12 @@ final class HybridGpuCollector: @unchecked Sendable {
     ) -> HybridGpuStatus {
         let stage = SysctlReader.int("debug.xegfx_stage") ?? 0
         let xegfxLoaded = stage > 0
+        let biosMode = BiosGraphicsMode.from(rawMuxState: SysctlReader.int("debug.legionhybrid_mux_state"))
         let armed = (SysctlReader.int("debug.legionhybrid_armed") ?? 0) != 0
         let dgpuHeadless = (SysctlReader.int("debug.nvaccel_headless") ?? 0) != 0
+        let dgpuPci = Self.readDgpuPciInfo()
         let rtd3Hooked = (SysctlReader.int("debug.legionhybrid_rtd3_hooked") ?? 0) != 0
+        let rtd3Enabled = (SysctlReader.int("debug.legionhybrid_rtd3_enable") ?? 1) != 0
         let rtd3OffCount = SysctlReader.int("debug.legionhybrid_rtd3_off_count") ?? 0
         let rtd3OnCount = SysctlReader.int("debug.legionhybrid_rtd3_on_count") ?? 0
         let rtd3State = SysctlReader.int("debug.legionhybrid_rtd3_state")
@@ -44,39 +49,41 @@ final class HybridGpuCollector: @unchecked Sendable {
         let irqCount = Self.parseUInt64Token("irqs", in: spinRaw) ?? 0
         let memMisses = Self.parseUInt64Token("misses", in: memRaw).map(Int.init) ?? 0
         let extDpActive = extDpRaw.contains("active=1")
-        let autoEnabled = !FileManager.default.fileExists(atPath: Self.autoOffFlagPath)
-        let appListText = (try? String(contentsOfFile: Self.dgpuListPath, encoding: .utf8)) ?? ""
+        let fm = FileManager.default
+        let autoOffExists = fm.fileExists(atPath: Self.autoOffFlagPath)
+        let dgpuOnlyExists = fm.fileExists(atPath: Self.dgpuOnlyFlagPath)
+        let routingMode = GpuRoutingMode.resolve(autoOffExists: autoOffExists, dgpuOnlyExists: dgpuOnlyExists)
+        let autoEnabled = routingMode != .igpuOnly
+        // 纯独显模式下 live nvmtl-dgpu.txt 为通配符 "*"，优先读取备份文件展示用户原有按应用名单。
+        let appListPath = (routingMode == .dgpuOnly && fm.fileExists(atPath: Self.dgpuListBackupPath))
+            ? Self.dgpuListBackupPath
+            : Self.dgpuListPath
+        let appListText = (try? String(contentsOfFile: appListPath, encoding: .utf8)) ?? ""
         let appList = Self.parseDgpuAppList(appListText)
 
-        let dgpuState: DgpuPowerState
-        if nvrmPresent {
-            if let rtd3State, rtd3State >= 3 {
-                dgpuState = .d3cold
-            } else {
-                dgpuState = .d0
-            }
-        } else if armed {
-            dgpuState = .off
-        } else {
-            dgpuState = .unknown
-        }
-
-        let backend: ActiveGpuBackend
-        if xegfxLoaded && nvrmPresent {
-            backend = .hybrid
-        } else if xegfxLoaded {
-            backend = .igpu
-        } else {
-            backend = .dgpu
-        }
+        let dgpuState = Self.resolveDgpuPowerState(
+            nvrmPresent: nvrmPresent,
+            rtd3State: rtd3State,
+            dgpuPciPresent: dgpuPci.present,
+            armed: armed
+        )
+        let backend = Self.resolveBackend(
+            biosMode: biosMode,
+            xegfxLoaded: xegfxLoaded,
+            nvrmPresent: nvrmPresent
+        )
 
         return HybridGpuStatus(
+            biosMode: biosMode,
             backend: backend,
             xegfxLoaded: xegfxLoaded,
             legionHybridArmed: armed,
+            dgpuPciPresent: dgpuPci.present,
             dgpuPresent: nvrmPresent,
             dgpuHeadless: dgpuHeadless,
+            dgpuProbeNote: dgpuPci.probeNote,
             rtd3Hooked: rtd3Hooked,
+            rtd3Enabled: rtd3Enabled,
             rtd3OffCount: rtd3OffCount,
             rtd3OnCount: rtd3OnCount,
             dgpuPowerState: dgpuState,
@@ -99,6 +106,7 @@ final class HybridGpuCollector: @unchecked Sendable {
             igpuExtDpActive: extDpActive,
             dgpuModelName: dgpuModelName,
             dgpuVramTotalBytes: dgpuVramTotalBytes,
+            routingMode: routingMode,
             bootAutoDgpuEnabled: autoEnabled,
             dgpuAppList: appList
         )
@@ -190,12 +198,72 @@ final class HybridGpuCollector: @unchecked Sendable {
         var result: [String] = []
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed == "*" { continue }
             if !result.contains(trimmed) {
                 result.append(trimmed)
             }
         }
         return result
+    }
+
+    /// 独显物理在位但 NVRM 未挂载时标记为保护回退（如 NVRMBootFB），避免误报已断电。
+    static func resolveDgpuPowerState(
+        nvrmPresent: Bool,
+        rtd3State: Int?,
+        dgpuPciPresent: Bool,
+        armed: Bool
+    ) -> DgpuPowerState {
+        if nvrmPresent {
+            return (rtd3State ?? 0) >= 3 ? .d3cold : .d0
+        }
+        if dgpuPciPresent { return .bootFallback }
+        return armed ? .off : .unknown
+    }
+
+    static func resolveBackend(
+        biosMode: BiosGraphicsMode,
+        xegfxLoaded: Bool,
+        nvrmPresent: Bool
+    ) -> ActiveGpuBackend {
+        if biosMode == .discrete { return .dgpu }
+        if xegfxLoaded && nvrmPresent { return .hybrid }
+        if xegfxLoaded { return .igpu }
+        return .dgpu
+    }
+
+    /// 扫描 PCIe 上 10de 显示控制器（兼容混合模式 PXSX@0 与 BIOS 独显模式 GFX0@0）。
+    private static func readDgpuPciInfo() -> (present: Bool, probeNote: String?) {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &iterator) == KERN_SUCCESS,
+              iterator != 0 else {
+            return (false, nil)
+        }
+        defer { IOObjectRelease(iterator) }
+
+        while true {
+            let entry = IOIteratorNext(iterator)
+            guard entry != 0 else { break }
+            defer { IOObjectRelease(entry) }
+
+            guard let vendorData = IORegistryEntryCreateCFProperty(entry, "vendor-id" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data,
+                  vendorData.count >= 4,
+                  vendorData.withUnsafeBytes({ $0.loadUnaligned(as: UInt32.self) }) == 0x10de else {
+                continue
+            }
+            guard let classData = IORegistryEntryCreateCFProperty(entry, "class-code" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data,
+                  classData.count >= 3,
+                  classData[2] == 0x03 else {
+                continue
+            }
+            var probeNote: String?
+            if let raw = IORegistryEntryCreateCFProperty(entry, "nvrm-probe" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() {
+                if let str = raw as? String, !str.isEmpty {
+                    probeNote = str
+                }
+            }
+            return (true, probeNote)
+        }
+        return (false, nil)
     }
 
     private static func readIgpuRegistryInfo() -> (name: String, vramBytes: Int64) {

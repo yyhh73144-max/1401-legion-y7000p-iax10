@@ -73,8 +73,8 @@ struct PowerControlPageView: View {
         let pct = battery?.percentage ?? 0
 
         return GlassCardView(
-            title: "电池健康与充电保护",
-            subtitle: "百分比与 macOS 菜单栏及 pmset 保持严格一致",
+            title: "电池与充电",
+            subtitle: "与系统电量一致",
             symbolName: activeChargeMode.symbolName,
             accent: accent
         ) {
@@ -178,13 +178,14 @@ struct PowerControlPageView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text("免密切换授权")
+                    Text("免密授权")
                         .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
                     StatusPillView(text: installed ? "已启用" : "未启用", tint: accent, showsDot: true)
                 }
                 Text(installed
-                     ? "性能模式、EPP、调度策略与功耗墙通过白名单脚本 /usr/local/libexec/legion-ctl 免密即时生效。"
-                     : "只需输入一次管理员密码安装白名单脚本（visudo 校验），后续在主窗口与菜单栏弹窗切换性能模式无需重复输入密码。")
+                     ? "已通过白名单脚本 /usr/local/libexec/legion-ctl 免密生效。"
+                     : "授权一次安装白名单脚本，后续切换无需重复输入密码。")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -226,8 +227,8 @@ struct PowerControlPageView: View {
     private var legionEcModeCard: some View {
         let activeEc = power?.performanceMode ?? .balanced
         return GlassCardView(
-            title: "LegionEC 性能模式",
-            subtitle: monitor.isPasswordlessHelperInstalled ? "已开启免密，点击即刻切换" : "通过 debug.legionec.mode 切换（启用上方免密后免弹窗）",
+            title: "性能模式",
+            subtitle: monitor.isPasswordlessHelperInstalled ? "已启用免密" : "切换需授权",
             symbolName: "gauge.with.needle.fill",
             accent: MonitorTheme.modeColor(power?.performanceMode)
         ) {
@@ -265,7 +266,7 @@ struct PowerControlPageView: View {
         }()
 
         return GlassCardView(
-            title: "风扇转速与曲线控制",
+            title: "风扇控制",
             subtitle: rpmSummary,
             symbolName: "fan.fill",
             accent: MonitorTheme.Colors.network
@@ -415,8 +416,8 @@ struct PowerControlPageView: View {
         let tgpOn = gpu?.tgpEnabled ?? false
 
         return GlassCardView(
-            title: "CPU 调度与硬件守护快捷开关",
-            subtitle: "全部受白名单脚本校验；开启免密后无需重复输密码",
+            title: "调度与守护",
+            subtitle: "白名单参数",
             symbolName: "slider.horizontal.3",
             accent: MonitorTheme.Colors.cpu
         ) {

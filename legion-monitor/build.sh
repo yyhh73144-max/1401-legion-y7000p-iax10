@@ -19,7 +19,7 @@ while IFS= read -r -d '' f; do
   UI_SRCS+=("$f")
 done < <(find "${PROJECT_DIR}/Sources/UI" -name '*.swift' -print0 | sort -z)
 
-OGKM_DIR="${LEGION_OGKM_DIR:-${HOME}/1401-gpu-tuning/src/open-gpu-kernel-modules-620.70.06}"
+OGKM_DIR="${LEGION_OGKM_DIR:-/Users/mfxiao/1401-gpu-tuning/src/open-gpu-kernel-modules-620.70.06}"
 BRIDGE_DIR="${PROJECT_DIR}/Sources/NvrmBridge"
 
 echo "[1/4] Running unit tests..."

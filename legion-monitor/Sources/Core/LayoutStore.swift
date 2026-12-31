@@ -73,6 +73,9 @@ final class LayoutStore: Sendable {
         if result.overviewCards.isEmpty {
             result.overviewCards = AppLayoutConfig.makeDefault().overviewCards
         }
+        result.menuBarItemConfigs = MenuBarItemConfig.normalized(result.menuBarItemConfigs)
+        let enabledKinds = result.menuBarItemConfigs.filter(\.enabled).map(\.kind)
+        result.menuBarItems = enabledKinds.isEmpty ? [.battery] : enabledKinds
         return result
     }
 }

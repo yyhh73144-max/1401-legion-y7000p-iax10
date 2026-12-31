@@ -53,7 +53,7 @@ enum LegionCtlArgValidator {
             guard value == "0" || value == "1" else { return nil }
             return ("debug.nvaccel_xeflip", value)
         case "dgpu":
-            guard ["on", "wake", "auto-on", "auto-off"].contains(value) else { return nil }
+            guard ["on", "wake", "auto-on", "auto-off", "dgpu-only"].contains(value) else { return nil }
             return ("legion-dgpu", value)
         case "dgpu-add", "dgpu-remove":
             guard isSafeAppEntry(value) else { return nil }
@@ -82,7 +82,7 @@ enum LegionCtlArgValidator {
 enum PrivilegedHelperManager {
     static let helperPath = "/usr/local/libexec/legion-ctl"
     static let sudoersPath = "/etc/sudoers.d/legion-monitor"
-    static let helperVersionTag = "LEGION_CTL_V3"
+    static let helperVersionTag = "LEGION_CTL_V4"
 
     static var isInstalled: Bool {
         let fm = FileManager.default
@@ -146,6 +146,16 @@ enum PrivilegedHelperManager {
         _ = try EcPowerCollector.runPrivilegedShell("/bin/rm -f \(hp) \(sp)")
     }
 
+    /// 仅当 sudo -n 因缺少免密授权而失败时回退 osascript；业务错误直接透传，避免重复弹窗。
+    static func shouldFallbackToOsascript(status: Int32, stderr: String) -> Bool {
+        guard status != 0 else { return false }
+        let lower = stderr.lowercased()
+        return lower.contains("a password is required")
+            || lower.contains("a terminal is required")
+            || lower.contains("no tty present")
+            || lower.contains("not allowed to execute")
+    }
+
     /// 优先免密执行白名单动作；未启用免密时自动回退单次 osascript 管理员授权。
     static func apply(action: String, value: String) throws {
         guard let validated = LegionCtlArgValidator.validate(action: action, value: value) else {
@@ -159,6 +169,17 @@ enum PrivilegedHelperManager {
             )
             if result.status == 0 {
                 return
+            }
+            if !shouldFallbackToOsascript(status: result.status, stderr: result.stderr) {
+                let detail: String
+                if !result.stderr.isEmpty {
+                    detail = result.stderr
+                } else if !result.stdout.isEmpty {
+                    detail = result.stdout
+                } else {
+                    detail = "退出码 \(result.status)"
+                }
+                throw ChargeControlError.privilegedActionFailed(detail)
             }
         }
 
@@ -278,7 +299,7 @@ enum PrivilegedHelperManager {
         ;;
       dgpu)
         case "${VALUE}" in
-          on|wake|auto-on|auto-off) exec /usr/local/bin/legion-dgpu "${VALUE}" ;;
+          on|wake|auto-on|auto-off|dgpu-only) exec /usr/local/bin/legion-dgpu "${VALUE}" ;;
           *) echo "invalid dgpu action" >&2; exit 2 ;;
         esac
         ;;

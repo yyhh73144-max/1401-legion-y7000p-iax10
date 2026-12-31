@@ -80,6 +80,7 @@ final class NvrmSysctlCollector: GpuSensorProvider, @unchecked Sendable {
             && initialHybrid.xegfxLoaded
             && initialHybrid.dgpuHeadless
             && initialHybrid.rtd3Hooked
+            && initialHybrid.rtd3Enabled
             && initialHybrid.dgpuPowerState == .d0
         let otherDgpuClients = isHybridHeadlessRtd3D0 ? HybridGpuCollector.countDgpuUserClients() : 0
         let probeStrategy = HybridGpuStatus.rusdProbeStrategy(
@@ -87,6 +88,7 @@ final class NvrmSysctlCollector: GpuSensorProvider, @unchecked Sendable {
             xegfxLoaded: initialHybrid.xegfxLoaded,
             dgpuHeadless: initialHybrid.dgpuHeadless,
             rtd3Hooked: initialHybrid.rtd3Hooked,
+            rtd3Enabled: initialHybrid.rtd3Enabled,
             dgpuPowerState: initialHybrid.dgpuPowerState,
             otherDgpuClientCount: otherDgpuClients
         )
@@ -175,12 +177,16 @@ final class NvrmSysctlCollector: GpuSensorProvider, @unchecked Sendable {
         lock.unlock()
 
         let hybridStatus = HybridGpuStatus(
+            biosMode: initialHybrid.biosMode,
             backend: initialHybrid.backend,
             xegfxLoaded: initialHybrid.xegfxLoaded,
             legionHybridArmed: initialHybrid.legionHybridArmed,
+            dgpuPciPresent: initialHybrid.dgpuPciPresent,
             dgpuPresent: initialHybrid.dgpuPresent,
             dgpuHeadless: initialHybrid.dgpuHeadless,
+            dgpuProbeNote: initialHybrid.dgpuProbeNote,
             rtd3Hooked: initialHybrid.rtd3Hooked,
+            rtd3Enabled: initialHybrid.rtd3Enabled,
             rtd3OffCount: initialHybrid.rtd3OffCount,
             rtd3OnCount: initialHybrid.rtd3OnCount,
             dgpuPowerState: initialHybrid.dgpuPowerState,
@@ -203,6 +209,7 @@ final class NvrmSysctlCollector: GpuSensorProvider, @unchecked Sendable {
             igpuExtDpActive: initialHybrid.igpuExtDpActive,
             dgpuModelName: gpuName,
             dgpuVramTotalBytes: vramTotalBytes,
+            routingMode: initialHybrid.routingMode,
             bootAutoDgpuEnabled: initialHybrid.bootAutoDgpuEnabled,
             dgpuAppList: initialHybrid.dgpuAppList
         )
@@ -236,12 +243,17 @@ final class NvrmSysctlCollector: GpuSensorProvider, @unchecked Sendable {
         let throttleMask: UInt32? = (hasRusd && rusd.has_throttle != 0) ? rusd.throttle_reasons : nil
         let fanRpm: Int? = (hasRusd && rusd.has_fan != 0 && rusd.fan_rpm > 0) ? Int(rusd.fan_rpm) : nil
 
-        let showIgpuFallback = hybridStatus.xegfxLoaded && !hasRusd
+        let showIgpuFallback = hybridStatus.biosMode != .discrete && hybridStatus.xegfxLoaded && !hasRusd
         let reportedName = showIgpuFallback ? hybridStatus.igpuModelName : gpuName
         let reportedVramTotal = showIgpuFallback && hybridStatus.igpuVramBytes > 0 ? hybridStatus.igpuVramBytes : vramTotalBytes
         let reportedCoreClock = showIgpuFallback ? hybridStatus.igpuCoreMhz : coreMhz
         let reportedTargetClock = showIgpuFallback ? hybridStatus.igpuMaxMhz : targetCoreMhz
-        let exposedHybrid: HybridGpuStatus? = (hybridStatus.xegfxLoaded || hybridStatus.legionHybridArmed) ? hybridStatus : nil
+        let exposedHybrid: HybridGpuStatus? = (
+            hybridStatus.xegfxLoaded
+                || hybridStatus.legionHybridArmed
+                || hybridStatus.biosMode != .unknown
+                || hybridStatus.dgpuPowerState == .bootFallback
+        ) ? hybridStatus : nil
 
         return GpuSnapshot(
             name: reportedName,

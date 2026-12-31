@@ -1,8 +1,17 @@
 diff --git a/kexts/XeGfxIntelFB/Info.plist b/kexts/XeGfxIntelFB/Info.plist
-index 0fa2ea5..2863221 100644
+index 0fa2ea5..bc8186c 100644
 --- a/kexts/XeGfxIntelFB/Info.plist
 +++ b/kexts/XeGfxIntelFB/Info.plist
-@@ -63,6 +63,8 @@
+@@ -51,6 +51,8 @@
+ 	</dict>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
++		<key>com.apple.iokit.IOACPIFamily</key>
++		<string>1.0.0d1</string>
+ 		<key>com.apple.iokit.IOGraphicsFamily</key>
+ 		<string>1.1</string>
+ 		<key>com.apple.iokit.IONDRVSupport</key>
+@@ -63,6 +65,8 @@
  		<string>8.0</string>
  		<key>com.apple.kpi.libkern</key>
  		<string>8.0</string>
@@ -12,10 +21,18 @@ index 0fa2ea5..2863221 100644
  	<key>OSBundleRequired</key>
  	<string>Root</string>
 diff --git a/kexts/XeGfxIntelFB/intelfb.cpp b/kexts/XeGfxIntelFB/intelfb.cpp
-index 33d5511..a45a997 100644
+index 33d5511..fb0d76e 100644
 --- a/kexts/XeGfxIntelFB/intelfb.cpp
 +++ b/kexts/XeGfxIntelFB/intelfb.cpp
-@@ -253,9 +253,13 @@ static bool xifbAddConsoleRange(IOService *pci)
+@@ -7,6 +7,7 @@
+ #include <IOKit/graphics/IODisplay.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/acpi/IOACPIPlatformDevice.h>
+ #include <string.h>
+ #include <libkern/c++/OSData.h>
+ #include <pexpert/pexpert.h>
+@@ -253,9 +254,13 @@ static bool xifbAddConsoleRange(IOService *pci)
  #define XIFB_BL_CTL  0xc8250
  #define XIFB_BL_FREQ 0xc8254
  #define XIFB_BL_DUTY 0xc8258
@@ -29,7 +46,7 @@ index 33d5511..a45a997 100644
  static bool xifbBlOff() { int off = 0; return PE_parse_boot_argn("-xeintelfbnobl", &off, sizeof off); }
  static uint32_t xifbBlFreq()         // the PWM period, 0 when the controller is off or not reachable
  {
-@@ -273,6 +277,7 @@ static uint32_t gAuxStatus;          // CTL after the last transfer, for the log
+@@ -273,6 +278,7 @@ static uint32_t gAuxStatus;          // CTL after the last transfer, for the log
  static int gAuxMode = -1;            // -1 not probed, 0 none, 1 Intel nits interface
  static int gAuxNitsMax = 500, gAuxNitsMin = 4, gAuxNits = -1;
  static int gAuxLevel = -1;       // the last level set through xifbBlSetRaw (0..XIFB_BL_MAX)
@@ -37,7 +54,7 @@ index 33d5511..a45a997 100644
  static int xifbAuxXfer(const uint8_t *tx, int txn, uint8_t *rx, int rxmax)   // reply bytes, or < 0
  {
      volatile uint32_t *r = gBlRegs;
-@@ -388,13 +393,14 @@ static int xifbBlGet()
+@@ -388,13 +394,14 @@ static int xifbBlGet()
  {
      const uint32_t f = xifbBlFreq();
      if (!f) {
@@ -55,7 +72,7 @@ index 33d5511..a45a997 100644
  }
  // <auxbl> 0.10.7: the level survives a restart. It is kept in NVRAM (2 bytes, written 3 s after the last change so a
  // slider drag is one write) and put back in start(), before the display asks what the level is.
-@@ -436,10 +442,12 @@ static void xifbBlSaveFn(thread_call_param_t, thread_call_param_t)
+@@ -436,10 +443,12 @@ static void xifbBlSaveFn(thread_call_param_t, thread_call_param_t)
  }
  static void xifbBlNote(int v)
  {
@@ -69,7 +86,7 @@ index 33d5511..a45a997 100644
      thread_call_enter_delayed(gBlSaveCall, dl);
  }
  static bool xifbBlSetRaw(uint32_t v)
-@@ -448,6 +456,7 @@ static bool xifbBlSetRaw(uint32_t v)
+@@ -448,6 +457,7 @@ static bool xifbBlSetRaw(uint32_t v)
      if (v > XIFB_BL_MAX) v = XIFB_BL_MAX;
      if (!f) { gAuxLevel = (int)v; }   // 0.10.8: the level as asked, so nits rounding cannot creep (307 -> 305 -> 302 over three boots)
      if (!f) return xifbAuxSetNits(gAuxNitsMin + (int)v * (gAuxNitsMax - gAuxNitsMin) / XIFB_BL_MAX);
@@ -77,7 +94,7 @@ index 33d5511..a45a997 100644
      gBlRegs[XIFB_BL_DUTY / 4] = (uint32_t)((uint64_t)f * (10 + (uint64_t)v * 990 / XIFB_BL_MAX) / 1000);
      return true;
  }
-@@ -457,7 +466,8 @@ static bool xifbBlSet(uint32_t v)
+@@ -457,7 +467,8 @@ static bool xifbBlSet(uint32_t v)
  {
      if (v > XIFB_BL_MAX) v = XIFB_BL_MAX;
      if (!xifbBlSetRaw(v)) return false;
@@ -87,7 +104,7 @@ index 33d5511..a45a997 100644
      return true;
  }
  // <auxbl> debug.xeintelfb_brightness: 0-1000 per mille, works without the system slider. debug.xeintelfb_dpcd: write
-@@ -501,7 +511,6 @@ static void xifbBlAttachHandler(IOService *fb);   // <auxbl> 0.10.4
+@@ -501,7 +512,6 @@ static void xifbBlAttachHandler(IOService *fb);   // <auxbl> 0.10.4
  class XeGfxIntelFramebuffer;
  static XeGfxIntelFramebuffer *gXifbMain = nullptr;
  static int gCurScale = 1;
@@ -95,7 +112,36 @@ index 33d5511..a45a997 100644
  static uint64_t gBlReconfigAt = 0;
  static int g10Bit = 1;
  static int gProMotion = 1;
-@@ -577,7 +586,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+@@ -546,6 +556,28 @@ static bool xifbMuxArmed(void) {
+ SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_mux_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+             xifb_mux_park_sysctl, "I", "0=online, 1=park+offline(fireConnect), 2=park-only fallback (requires xegfxmux=arm)");
+ 
++// Read-only ACPI MXDS(0) probe matching LegionHybrid; fails open to Hybrid if unavailable.
++static bool xifbIsBiosDiscrete(void)
++{
++    IORegistryEntry *e = IORegistryEntry::fromPath(
++        "IOACPIPlane:/_SB/PC00/RP01@60000/PXSX@0/EDP1@8000a450");
++    if (!e)
++        return false;
++    bool discrete = false;
++    if (IOACPIPlatformDevice *edp = OSDynamicCast(IOACPIPlatformDevice, e)) {
++        OSObject *arg = OSNumber::withNumber(0ull, 32);
++        OSObject *res = nullptr;
++        if (arg && edp->evaluateObject("MXDS", &res, &arg, 1) == kIOReturnSuccess) {
++            if (OSNumber *n = OSDynamicCast(OSNumber, res))
++                discrete = ((n->unsigned32BitValue() & 0x3u) == 2u);
++        }
++        if (res) res->release();
++        if (arg) arg->release();
++    }
++    e->release();
++    return discrete;
++}
++
+ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+     OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
+     uint8_t fEdid[256]; int fEdidLen = 0; uint32_t fHz16 = 0;
+@@ -577,7 +609,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                          uint16_t *vtot = nullptr, uint16_t *vblankExt = nullptr) const {
          if (!fHiDpiOn) return false;
          const uint16_t bv = fBootVtot ? fBootVtot : 1632u;
@@ -104,7 +150,7 @@ index 33d5511..a45a997 100644
          if (mode == fBootMode) {
              *w = fNativeW; *h = fNativeH;
              if (hz16) *hz16 = fHz16 ? fHz16 : (60u << 16);
-@@ -617,7 +626,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+@@ -617,7 +649,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
          tr.minPixelClock = 25000000ULL; tr.maxPixelClock = 1200000000ULL; tr.maxPixelError = 1000000;
          tr.supportedSyncFlags = 0xffffffffu; tr.supportedSignalLevels = 0xffffffffu; tr.supportedSignalConfigs = 0xffffffffu;
          tr.minFrameRate = 49; tr.maxFrameRate = 240; tr.minLineRate = 15000; tr.maxLineRate = 400000;
@@ -113,7 +159,7 @@ index 33d5511..a45a997 100644
          tr.charSizeHorizontalActive = tr.charSizeHorizontalBlanking = tr.charSizeHorizontalSyncOffset = tr.charSizeHorizontalSyncPulse = 1;
          tr.charSizeVerticalActive = tr.charSizeVerticalBlanking = tr.charSizeVerticalSyncOffset = tr.charSizeVerticalSyncPulse = 1;
          tr.charSizeHorizontalBorderLeft = tr.charSizeHorizontalBorderRight = tr.charSizeVerticalBorderTop = tr.charSizeVerticalBorderBottom = 1;
-@@ -627,8 +636,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+@@ -627,8 +659,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
          tr.minHorizontalSyncOffsetClocks = 1; tr.maxHorizontalSyncOffsetClocks = 1024;
          tr.minHorizontalPulseWidthClocks = 1; tr.maxHorizontalPulseWidthClocks = 1024;
          tr.minVerticalActiveClocks = 480; tr.maxVerticalActiveClocks = 2400;
@@ -124,7 +170,7 @@ index 33d5511..a45a997 100644
          tr.minVerticalPulseWidthClocks = 1; tr.maxVerticalPulseWidthClocks = 512;
          tr.maxNumLinks = 1;
          if (OSData *d = OSData::withBytes(&tr, sizeof(tr))) { setProperty(kIOFBTimingRangeKey, d); d->release(); }
-@@ -636,25 +645,36 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+@@ -636,25 +668,36 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
      void xifbPopulateExtraModes() {
          fExtraCount = 0;
          if (fNativeW == 2560 && fNativeH == 1600) {
@@ -165,7 +211,7 @@ index 33d5511..a45a997 100644
          }
      }
      void xifbFillTimingForVtot(IODetailedTimingInformationV2 *d, uint32_t vtot, uint16_t vblankExt) const {
-@@ -683,6 +703,12 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+@@ -683,6 +726,12 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
          d->verticalSyncOffset = vtot - d->verticalActive - vsw - vbp;
          d->verticalSyncPulseWidth = vsw;
          d->verticalBlankingExtension = vblankExt;
@@ -178,7 +224,7 @@ index 33d5511..a45a997 100644
          d->minPixelClock = d->pixelClock;
          d->maxPixelClock = d->pixelClock;
          d->numLinks = 1;
-@@ -697,7 +723,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+@@ -697,7 +746,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
      uint32_t fCurSrcW = 0, fCurSrcH = 0; IOLock *fCurImgLock = nullptr;
      uint32_t fCurSlotRows[3] = { XIFB_CUR_DIM, XIFB_CUR_DIM, XIFB_CUR_DIM };
      uint32_t fCurOkCnt = 0, fCurDecCnt = 0, fCurLastW = 0, fCurLastH = 0, fCurMaxW = 0, fCurMaxH = 0;
@@ -187,7 +233,7 @@ index 33d5511..a45a997 100644
      uint64_t fCurPte[3][kCurPages] = {};
      uint32_t fCurActiveSlot = 0, fCurScanSlot = 0, fCurArmedFrame = 0;
      uint8_t fCurSlotCount = 1;
-@@ -1058,6 +1084,12 @@ public:
+@@ -1058,6 +1107,12 @@ public:
              uint32_t ctl = rd(XIFB_P1_CTL);
              if (ctl & 0x80000000u) fSavedPlaneCtl = ctl;
              fSavedBlLevel = xifbBlGet();
@@ -200,7 +246,7 @@ index 33d5511..a45a997 100644
              fPanelBlank = true; gPanelBlank = 1;
              if (fCurLock) {
                  IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-@@ -1068,22 +1100,58 @@ public:
+@@ -1068,22 +1123,58 @@ public:
                  wr(XIFB_P1_CTL, fSavedPlaneCtl & ~0x80000000u);
                  wr(XIFB_P1_SURF, rd(XIFB_P1_SURF));
              }
@@ -264,7 +310,20 @@ index 33d5511..a45a997 100644
          }
          if (fBlankLock) IOLockUnlock(fBlankLock);
      }
-@@ -1216,7 +1284,7 @@ public:
+@@ -1161,10 +1252,12 @@ public:
+     IOService *probe(IOService *provider, SInt32 *score) override {
+         int off = 0;
+         if (PE_parse_boot_argn("-xeintelfboff", &off, sizeof off)) { XIFBLOG("off by boot-arg"); return nullptr; }
++        if (xifbIsBiosDiscrete()) { XIFBLOG("BIOS Discrete mode (MXDS=2): declining"); return nullptr; }
+         if (xifbGuardTripped()) { XIFBLOG("boot guard tripped (two starts without WindowServer): declining"); return nullptr; }
+         return IONDRVFramebuffer::probe(provider, score);
+     }
+     bool start(IOService *provider) override {
++        if (xifbIsBiosDiscrete()) { XIFBLOG("BIOS Discrete mode (MXDS=2): skipping start"); return false; }
+         xifbGuardCount();
+         // System Profiler names the GPU from the PCI device's "model"; without it About This Mac shows a bare "Display"
+         if (!provider->getProperty("model")) {
+@@ -1216,7 +1309,7 @@ public:
              int no10 = 0, val10 = 1, novrr = 0;
              if (PE_parse_boot_argn("-xeintelfbno10bit", &no10, sizeof no10)) g10Bit = 0;
              else if (PE_parse_boot_argn("xeintelfb10bit", &val10, sizeof val10)) g10Bit = val10 ? 1 : 0;
@@ -273,7 +332,7 @@ index 33d5511..a45a997 100644
          }
          { static bool curReg; if (!curReg) { curReg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_cursor_scale); sysctl_register_oid(&sysctl__debug_xeintelfb_blank); sysctl_register_oid(&sysctl__debug_xeintelfb_mux_park); sysctl_register_oid(&sysctl__debug_xeintelfb_10bit); sysctl_register_oid(&sysctl__debug_xeintelfb_promotion); sysctl_register_oid(&sysctl__debug_xeintelfb_idle_ms); sysctl_register_oid(&sysctl__debug_xeintelfb_rr_hw); sysctl_register_oid(&sysctl__debug_xeintelfb_vrr_modes); sysctl_register_oid(&sysctl__debug_xeintelfb_hw_hz); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_info); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_sync); } }
          if (fCurWanted) curArm();   // <lab> Legion: langsung siap; Zenbook: menunggu framebuffer dipindah
-@@ -1224,7 +1292,7 @@ public:
+@@ -1224,7 +1317,7 @@ public:
              gBlRegs = fR;
              if (!xifbBlFreq()) xifbAuxProbe();   // <auxbl> OLED: brightness over DP AUX
              static bool reg; if (!reg) { reg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_brightness); sysctl_register_oid(&sysctl__debug_xeintelfb_dpcd); sysctl_register_oid(&sysctl__debug_xeintelfb_brightness_restored); }
@@ -282,7 +341,7 @@ index 33d5511..a45a997 100644
              XIFBLOG("backlight: PWM %s, period %u, AUX mode %d, brightness %d of %d", xifbBlFreq() ? "on" : "OFF", xifbBlFreq(), gAuxMode, xifbBlGet(), XIFB_BL_MAX);
          }
          if (xifbBlGet() >= 0) xifbBlAttachHandler(this);   // <auxbl> before the display starts and searches under its framebuffer
-@@ -1303,7 +1371,7 @@ public:
+@@ -1303,7 +1396,7 @@ public:
                  fBootVtot = 1632u;
              }
              fCurVtot = fBootVtot; fHwVtot = fBootVtot;
@@ -291,7 +350,7 @@ index 33d5511..a45a997 100644
              nanoseconds_to_absolutetime(500000000ull, &fIdleThreshAbs);
              fLastActivityAbs = mach_absolute_time();
              int nohidpi = 0;
-@@ -1521,9 +1589,11 @@ public:
+@@ -1521,9 +1614,11 @@ public:
              if (rd(0x60a70) & 0x80000000u) wr(0x60a70, 0xc0000000u);
          }
          (void)rd(0x6000c);
@@ -303,7 +362,7 @@ index 33d5511..a45a997 100644
          return true;
      }
      int fastHwHz100() {
-@@ -1739,6 +1809,33 @@ public:
+@@ -1739,6 +1834,33 @@ public:
          }
          return IONDRVFramebuffer::registerPowerDriver(controllingDriver, powerStates, numberOfStates);
      }
@@ -337,7 +396,7 @@ index 33d5511..a45a997 100644
      IOReturn setAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t value) override {
          if (attr == kConnectionPower) {
              if (fAllowSleep) logDisplayRegs(value == 0 ? "power-off-pre" : "power-on-pre");
-@@ -1881,7 +1978,7 @@ public:
+@@ -1881,7 +2003,7 @@ public:
      IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
          if (!info) return kIOReturnBadArgument;
          const uint16_t bv = fBootVtot ? fBootVtot : 1632u;
@@ -346,7 +405,16 @@ index 33d5511..a45a997 100644
          if (!fHiDpiOn || mode == fBootMode) {
              IOReturn r = IONDRVFramebuffer::getTimingInfoForDisplayMode(mode, info);
              if (fHiDpiOn && (r != kIOReturnSuccess || bext)) {
-@@ -2241,11 +2338,23 @@ public:
+@@ -2107,7 +2229,7 @@ class XeGfxBacklight : public IODisplayParameterHandler {
+     uint64_t fZeroAt = 0;
+ public:
+     IOService *probe(IOService *provider, SInt32 *score) override {
+-        return xifbBlOff() ? nullptr : IODisplayParameterHandler::probe(provider, score);
++        return (xifbBlOff() || xifbIsBiosDiscrete()) ? nullptr : IODisplayParameterHandler::probe(provider, score);
+     }
+     bool start(IOService *provider) override {
+         if (!IODisplayParameterHandler::start(provider)) return false;
+@@ -2241,11 +2363,23 @@ public:
              }
              return xifbBlSet(v);
          } else {
