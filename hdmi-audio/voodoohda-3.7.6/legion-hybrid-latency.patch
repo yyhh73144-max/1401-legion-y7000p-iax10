@@ -1,0 +1,178 @@
+--- tranc/Parser.cpp
++++ tranc/Parser.cpp
+@@ -2415,6 +2415,7 @@
+ 			if (!(ctl->dir & HDA_CTL_OUT)) continue;
+ 			if (!ctl->widget) continue;
+ 			Widget *w = ctl->widget;
++			if (w->enable == 0) continue;
+ 			if (w->type != HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_PIN_COMPLEX) continue;
+ 			UInt32 devType = w->pin.config & HDA_CONFIG_DEFAULTCONF_DEVICE_MASK;
+ 			if (devType != HDA_CONFIG_DEFAULTCONF_DEVICE_LINE_OUT &&
+@@ -2440,6 +2441,9 @@
+ 			sendCommand(HDA_CMD_SET_PIN_WIDGET_CTRL(cad, widget->nid, widget->pin.ctrl), cad);
+ 		if (widget->params.eapdBtl != HDAC_INVALID) {
+ 		    UInt32 val;
++			// 禁用引脚（如未连接 nid 27）及默认静音启动时保持 EAPD 关闭，消除加载界面功放脉冲与底噪。
++			if (widget->enable == 0 || mMixerDefaults[SOUND_MIXER_OGAIN] == 0)
++				widget->params.eapdBtl &= ~HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
+ 			val = widget->params.eapdBtl;
+ 			if (funcGroup->audio.quirks & HDA_QUIRK_EAPDINV)
+ 				val ^= HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
+--- tranc/VoodooHDADevice.cpp
++++ tranc/VoodooHDADevice.cpp
+@@ -2949,6 +2949,9 @@
+ 		Widget *widget = NULL;
+ 		int i;
+ 		UInt32 orig;
++		// 仅控制当前播放通道关联引脚的 EAPD，防止耳机恢复音量误触内置扬声器功放。
++		int targetAssoc = (pcmDevice->playChanId >= 0 && pcmDevice->playChanId < mNumChannels)
++			? mChannels[pcmDevice->playChanId].assocNum : -1;
+ 	
+ 		for (i = funcGroup->startNode; i < funcGroup->endNode; i++) {
+ 			widget = widgetGet(funcGroup, i);
+@@ -2957,6 +2960,8 @@
+ 			if ((widget->type != HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_PIN_COMPLEX) ||
+ 			    	(widget->params.eapdBtl == HDAC_INVALID))
+ 				continue;
++			if (targetAssoc >= 0 && widget->bindAssoc != targetAssoc)
++				continue;
+ 			break;
+ 		}
+ 		
+--- tranc/VoodooHDAEngine.h
++++ tranc/VoodooHDAEngine.h
+@@ -42,6 +42,8 @@
+ 	UInt32					oldOutVolumeLeft;
+ 	UInt32					oldOutVolumeRight;
+ 	UInt32					oldInputGain;
++	bool					mOutputMuted;
++	bool					mEapdEnabled;
+ 
+ 	// cue8chalk: flag for volume change fix
+ 	bool mEnableVolumeChangeFix;
+@@ -49,6 +51,7 @@
+ 	bool mEnableMuteFix;
+ 	
+ 	void messageHandler(UInt32 type, const char *format, ...) __attribute__ ((format (printf, 3, 4)));
++	void applyOutputVolumeAndEapd(PcmDevice *pcmDevice, UInt32 left, UInt32 right, bool muted);
+ 
+ 	void setPinName(UInt32 pinConfig, const char* name);
+ 	void setPinNameForDigital(const char* name, UInt32 portType, UInt32 mask);
+--- tranc/VoodooHDAEngine.cpp
++++ tranc/VoodooHDAEngine.cpp
+@@ -8,6 +8,7 @@
+ #include "Tables.h"
+ 
+ #include <libkern/version.h>
++#include <IOKit/IOLib.h>
+ #include <IOKit/audio/IOAudioDefines.h>
+ #include <IOKit/audio/IOAudioPort.h>
+ #include <IOKit/audio/IOAudioSelectorControl.h>
+@@ -24,8 +25,9 @@
+ 
+ #define SAMPLE_CHANNELS		2	// forced stereo quirk is always enabled
+ 
+-#define SAMPLE_OFFSET		64	// note: these values definitely need to be tweaked
+-#define SAMPLE_LATENCY		32
++// XeGfx 混合模式下提高缓冲安全裕量（5.33 ms @ 48kHz），避免图形争抢引起欠载爆音。
++#define SAMPLE_OFFSET		256
++#define SAMPLE_LATENCY		256
+ 
+ //extern const char * const gDeviceTypes[], * const gConnTypes[];
+ 
+@@ -68,6 +70,8 @@
+ 		goto done;
+ 
+ 	mChannel = channel;
++	mOutputMuted = false;
++	mEapdEnabled = false;
+ 
+ 	result = true;
+ done:
+@@ -1057,6 +1061,32 @@
+ }
+ 
+ __attribute__((visibility("hidden")))
++void VoodooHDAEngine::applyOutputVolumeAndEapd(PcmDevice *pcmDevice, UInt32 left, UInt32 right, bool muted)
++{
++	if (!pcmDevice)
++		return;
++	bool wantActive = !muted && (left > 0 || right > 0);
++	// 功放启停严格遵循先静音再开关 EAPD 并等待偏置稳定，避免 Class-D 直流冲击爆音。
++	if (wantActive && !mEapdEnabled) {
++		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, 0, 0);
++		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_OGAIN, 100, 100);
++		mEapdEnabled = true;
++		IOSleep(20);
++		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, left, right);
++		return;
++	}
++	if (!wantActive && mEapdEnabled) {
++		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, 0, 0);
++		IOSleep(15);
++		mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_OGAIN, 0, 0);
++		mEapdEnabled = false;
++		return;
++	}
++	mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME,
++								 wantActive ? left : 0, wantActive ? right : 0);
++}
++
++__attribute__((visibility("hidden")))
+ IOReturn VoodooHDAEngine::volumeChanged(IOAudioControl *volumeControl, SInt32 oldValue, SInt32 newValue)
+ {
+ 	if(mVerbose >2)
+@@ -1074,21 +1104,12 @@
+ 				/* Left channel */
+ 				if(volumeControl->getChannelID() == 1) {
+ 					oldOutVolumeLeft = newValue;
+-					if (mEnableVolumeChangeFix) {
+-						mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_PCM, newValue, newValue);
+-					} else {
+-						mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, newValue, pcmDevice->right[0]);
+-					}
+-          
++					applyOutputVolumeAndEapd(pcmDevice, oldOutVolumeLeft, oldOutVolumeRight, mOutputMuted);
+ 				}
+ 				/* Right channel */
+ 				else if(volumeControl->getChannelID() == 2) {
+ 					oldOutVolumeRight = newValue;
+-					if (mEnableVolumeChangeFix) {
+-						mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_PCM, newValue, newValue);
+-					} else {
+-						mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_VOLUME, pcmDevice->left[0], newValue);
+-					}
++					applyOutputVolumeAndEapd(pcmDevice, oldOutVolumeLeft, oldOutVolumeRight, mOutputMuted);
+ 				}
+ 				
+ 				break;
+@@ -1099,13 +1120,6 @@
+ 			default:
+ 				break;
+ 		}
+-		// cue8chalk: this seems to be needed when pin configs aren't set properly
+-		if (mEnableVolumeChangeFix) {
+-			for (int n = 0; n < SOUND_MIXER_NRDEVICES; n++){
+-				mDevice->audioCtlOssMixerSet(pcmDevice, n, newValue, newValue);
+-			}
+-		}
+-    
+ 	}
+ 
+ 	return kIOReturnSuccess;
+@@ -1135,6 +1149,15 @@
+     
+ 	PcmDevice *pcmDevice = mChannel->pcmDevice;
+     
++	if (ossDev == SOUND_MIXER_VOLUME) {
++		mOutputMuted = (newValue != 0);
++		if (!mOutputMuted && mChannel->funcGroup->audio.assocs[mChannel->assocNum].digital) {
++			oldOutVolumeLeft = oldOutVolumeRight = 100;
++		}
++		applyOutputVolumeAndEapd(pcmDevice, oldOutVolumeLeft, oldOutVolumeRight, mOutputMuted);
++		return kIOReturnSuccess;
++	}
++
+ 	if (newValue) {
+         // VertexBZ: Mute fix
+         if(mEnableMuteFix){

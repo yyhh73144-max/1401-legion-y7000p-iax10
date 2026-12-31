@@ -1,0 +1,373 @@
+diff --git a/kexts/XeGfxIntelFB/Info.plist b/kexts/XeGfxIntelFB/Info.plist
+index 0fa2ea5..2863221 100644
+--- a/kexts/XeGfxIntelFB/Info.plist
++++ b/kexts/XeGfxIntelFB/Info.plist
+@@ -63,6 +63,8 @@
+ 		<string>8.0</string>
+ 		<key>com.apple.kpi.libkern</key>
+ 		<string>8.0</string>
++		<key>com.apple.kpi.mach</key>
++		<string>8.0</string>
+ 	</dict>
+ 	<key>OSBundleRequired</key>
+ 	<string>Root</string>
+diff --git a/kexts/XeGfxIntelFB/intelfb.cpp b/kexts/XeGfxIntelFB/intelfb.cpp
+index 33d5511..a45a997 100644
+--- a/kexts/XeGfxIntelFB/intelfb.cpp
++++ b/kexts/XeGfxIntelFB/intelfb.cpp
+@@ -253,9 +253,13 @@ static bool xifbAddConsoleRange(IOService *pci)
+ #define XIFB_BL_CTL  0xc8250
+ #define XIFB_BL_FREQ 0xc8254
+ #define XIFB_BL_DUTY 0xc8258
++#define XIFB_BL_PWM_ENABLE (1u << 31)
++#define XIFB_PP_CONTROL    0xc7204u
++#define XIFB_EDP_BLC_ENABLE (1u << 2)
+ #define XIFB_BL_MAX  1024
+ #define XIFB_BL_LMAX 65536   // the linear keys' range, as on Intel MacBooks
+ static volatile uint32_t *gBlRegs;   // set by the framebuffer once its BAR 0 is mapped
++static int gPanelBlank = 0;
+ static bool xifbBlOff() { int off = 0; return PE_parse_boot_argn("-xeintelfbnobl", &off, sizeof off); }
+ static uint32_t xifbBlFreq()         // the PWM period, 0 when the controller is off or not reachable
+ {
+@@ -273,6 +277,7 @@ static uint32_t gAuxStatus;          // CTL after the last transfer, for the log
+ static int gAuxMode = -1;            // -1 not probed, 0 none, 1 Intel nits interface
+ static int gAuxNitsMax = 500, gAuxNitsMin = 4, gAuxNits = -1;
+ static int gAuxLevel = -1;       // the last level set through xifbBlSetRaw (0..XIFB_BL_MAX)
++static int gPwmLevel = -1;       // 避免 PWM 占空比整数截断导致逐次开机亮度下滑
+ static int xifbAuxXfer(const uint8_t *tx, int txn, uint8_t *rx, int rxmax)   // reply bytes, or < 0
+ {
+     volatile uint32_t *r = gBlRegs;
+@@ -388,13 +393,14 @@ static int xifbBlGet()
+ {
+     const uint32_t f = xifbBlFreq();
+     if (!f) {
+-        if (gAuxMode != 1) return -1;
++        if (gAuxMode != 1) return gPanelBlank ? 0 : -1;
+         if (gAuxLevel >= 0) return gAuxLevel;
+         const int n = gAuxNits < 0 ? gAuxNitsMax : gAuxNits;   // not under AUX control yet: the panel is at its maximum
+         return n <= gAuxNitsMin ? 0 : n >= gAuxNitsMax ? XIFB_BL_MAX : (n - gAuxNitsMin) * XIFB_BL_MAX / (gAuxNitsMax - gAuxNitsMin);
+     }
+-    const uint64_t pm = (uint64_t)gBlRegs[XIFB_BL_DUTY / 4] * 1000 / f;   // per mille
+-    return pm <= 10 ? 0 : pm >= 1000 ? XIFB_BL_MAX : (int)((pm - 10) * XIFB_BL_MAX / 990);
++    if (gPwmLevel >= 0) return gPwmLevel;
++    const uint64_t pm = ((uint64_t)gBlRegs[XIFB_BL_DUTY / 4] * 1000 + f / 2) / f;   // per mille (rounded)
++    return pm <= 10 ? 0 : pm >= 1000 ? XIFB_BL_MAX : (int)(((pm - 10) * XIFB_BL_MAX + 495) / 990);
+ }
+ // <auxbl> 0.10.7: the level survives a restart. It is kept in NVRAM (2 bytes, written 3 s after the last change so a
+ // slider drag is one write) and put back in start(), before the display asks what the level is.
+@@ -436,10 +442,12 @@ static void xifbBlSaveFn(thread_call_param_t, thread_call_param_t)
+ }
+ static void xifbBlNote(int v)
+ {
++    // 息屏或调至 0 时不覆盖记忆亮度，缩短防抖窗口避免快速重启丢失最新亮度。
++    if (v <= 0) return;
+     gBlSaveV = v;
+     if (!gBlSaveCall) gBlSaveCall = thread_call_allocate(xifbBlSaveFn, nullptr);
+     if (!gBlSaveCall) return;
+-    uint64_t dl; clock_interval_to_deadline(3, kSecondScale, &dl);
++    uint64_t dl; clock_interval_to_deadline(300, kMillisecondScale, &dl);
+     thread_call_enter_delayed(gBlSaveCall, dl);
+ }
+ static bool xifbBlSetRaw(uint32_t v)
+@@ -448,6 +456,7 @@ static bool xifbBlSetRaw(uint32_t v)
+     if (v > XIFB_BL_MAX) v = XIFB_BL_MAX;
+     if (!f) { gAuxLevel = (int)v; }   // 0.10.8: the level as asked, so nits rounding cannot creep (307 -> 305 -> 302 over three boots)
+     if (!f) return xifbAuxSetNits(gAuxNitsMin + (int)v * (gAuxNitsMax - gAuxNitsMin) / XIFB_BL_MAX);
++    gPwmLevel = (int)v;
+     gBlRegs[XIFB_BL_DUTY / 4] = (uint32_t)((uint64_t)f * (10 + (uint64_t)v * 990 / XIFB_BL_MAX) / 1000);
+     return true;
+ }
+@@ -457,7 +466,8 @@ static bool xifbBlSet(uint32_t v)
+ {
+     if (v > XIFB_BL_MAX) v = XIFB_BL_MAX;
+     if (!xifbBlSetRaw(v)) return false;
+-    xifbBlNote((int)v); xifbBlPublish(v);
++    if (v > 0) xifbBlNote((int)v);
++    xifbBlPublish(v);
+     return true;
+ }
+ // <auxbl> debug.xeintelfb_brightness: 0-1000 per mille, works without the system slider. debug.xeintelfb_dpcd: write
+@@ -501,7 +511,6 @@ static void xifbBlAttachHandler(IOService *fb);   // <auxbl> 0.10.4
+ class XeGfxIntelFramebuffer;
+ static XeGfxIntelFramebuffer *gXifbMain = nullptr;
+ static int gCurScale = 1;
+-static int gPanelBlank = 0;
+ static uint64_t gBlReconfigAt = 0;
+ static int g10Bit = 1;
+ static int gProMotion = 1;
+@@ -577,7 +586,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+                         uint16_t *vtot = nullptr, uint16_t *vblankExt = nullptr) const {
+         if (!fHiDpiOn) return false;
+         const uint16_t bv = fBootVtot ? fBootVtot : 1632u;
+-        const uint16_t bext = (gVrrModes && fNativeW == 2560 && fNativeH == 1600 && (fHz16 >> 16) >= 160) ? 2856u : 0u;
++        const uint16_t bext = (gVrrModes && fNativeW == 2560 && fNativeH == 1600 && (fHz16 >> 16) >= 160 && (fHz16 >> 16) < 200) ? 2856u : 0u;
+         if (mode == fBootMode) {
+             *w = fNativeW; *h = fNativeH;
+             if (hz16) *hz16 = fHz16 ? fHz16 : (60u << 16);
+@@ -617,7 +626,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+         tr.minPixelClock = 25000000ULL; tr.maxPixelClock = 1200000000ULL; tr.maxPixelError = 1000000;
+         tr.supportedSyncFlags = 0xffffffffu; tr.supportedSignalLevels = 0xffffffffu; tr.supportedSignalConfigs = 0xffffffffu;
+         tr.minFrameRate = 49; tr.maxFrameRate = 240; tr.minLineRate = 15000; tr.maxLineRate = 400000;
+-        tr.maxHorizontalTotal = 8192; tr.maxVerticalTotal = 4608;
++        tr.maxHorizontalTotal = 8192; tr.maxVerticalTotal = 8192;
+         tr.charSizeHorizontalActive = tr.charSizeHorizontalBlanking = tr.charSizeHorizontalSyncOffset = tr.charSizeHorizontalSyncPulse = 1;
+         tr.charSizeVerticalActive = tr.charSizeVerticalBlanking = tr.charSizeVerticalSyncOffset = tr.charSizeVerticalSyncPulse = 1;
+         tr.charSizeHorizontalBorderLeft = tr.charSizeHorizontalBorderRight = tr.charSizeVerticalBorderTop = tr.charSizeVerticalBorderBottom = 1;
+@@ -627,8 +636,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+         tr.minHorizontalSyncOffsetClocks = 1; tr.maxHorizontalSyncOffsetClocks = 1024;
+         tr.minHorizontalPulseWidthClocks = 1; tr.maxHorizontalPulseWidthClocks = 1024;
+         tr.minVerticalActiveClocks = 480; tr.maxVerticalActiveClocks = 2400;
+-        tr.minVerticalBlankingClocks = 1; tr.maxVerticalBlankingClocks = 4096;
+-        tr.minVerticalSyncOffsetClocks = 1; tr.maxVerticalSyncOffsetClocks = 4096;
++        tr.minVerticalBlankingClocks = 1; tr.maxVerticalBlankingClocks = 8192;
++        tr.minVerticalSyncOffsetClocks = 1; tr.maxVerticalSyncOffsetClocks = 8192;
+         tr.minVerticalPulseWidthClocks = 1; tr.maxVerticalPulseWidthClocks = 512;
+         tr.maxNumLinks = 1;
+         if (OSData *d = OSData::withBytes(&tr, sizeof(tr))) { setProperty(kIOFBTimingRangeKey, d); d->release(); }
+@@ -636,25 +645,36 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+     void xifbPopulateExtraModes() {
+         fExtraCount = 0;
+         if (fNativeW == 2560 && fNativeH == 1600) {
+-            const bool multiRr = (fHz16 >> 16) >= 160;
++            // 2244/4488 VTOTAL 仅针对 ATNA60HS01-0 165Hz OLED 面板；240Hz eDP（如 MNG007DA6-2）按 4×bootVTot 切 60Hz。
++            const uint32_t bootHz = fHz16 >> 16;
++            const bool multiRr165 = bootHz >= 160 && bootHz < 200;
++            const bool multiRr240 = bootHz >= 220 && bootHz <= 260 && fBootVtot > fNativeH && ((uint32_t)fBootVtot * 4u) <= 8191u;
+             const uint16_t bv = fBootVtot ? fBootVtot : 1632u;
++            const uint16_t vtot60 = multiRr240 ? (uint16_t)(bv * 4u) : 4488u;
+             const uint32_t hiHz = fHz16 ? fHz16 : (165u << 16);
+-            const uint16_t pmExt = (multiRr && gVrrModes) ? (uint16_t)(4488u - bv) : 0u;
++            const uint16_t pmExt = (multiRr165 && gVrrModes) ? (uint16_t)(4488u - bv) : 0u;
+             static const uint32_t kSizes[][2] = {
+                 {2880, 1800}, {3200, 2000}, {3360, 2100}, {3840, 2400}, {2304, 1440}, {2048, 1280}
+             };
+             IODisplayModeID nextId = fBootMode + 1;
+-            if (multiRr) {
++            if (multiRr165) {
+                 fExtraModes[fExtraCount++] = { nextId++, 2560, 1600, 120u << 16, 2244u, 0u };
+                 fExtraModes[fExtraCount++] = { nextId++, 2560, 1600,  60u << 16, 4488u, 0u };
+             }
+             for (unsigned i = 0; i < 6 && fExtraCount + 3 <= 32; i++) {
+                 fExtraModes[fExtraCount++] = { nextId++, kSizes[i][0], kSizes[i][1], hiHz, bv, pmExt };
+-                if (multiRr) {
++                if (multiRr165) {
+                     fExtraModes[fExtraCount++] = { nextId++, kSizes[i][0], kSizes[i][1], 120u << 16, 2244u, 0u };
+                     fExtraModes[fExtraCount++] = { nextId++, kSizes[i][0], kSizes[i][1],  60u << 16, 4488u, 0u };
+                 }
+             }
++            // 将 240Hz 面板的 60Hz 模式追加在尾部，保持原有 240Hz 模式 ID（如 1600x1000 HiDPI = 102）不变。
++            if (multiRr240 && fExtraCount < 32) {
++                fExtraModes[fExtraCount++] = { nextId++, 2560, 1600, 60u << 16, vtot60, 0u };
++                for (unsigned i = 0; i < 6 && fExtraCount < 32; i++) {
++                    fExtraModes[fExtraCount++] = { nextId++, kSizes[i][0], kSizes[i][1], 60u << 16, vtot60, 0u };
++                }
++            }
+         }
+     }
+     void xifbFillTimingForVtot(IODetailedTimingInformationV2 *d, uint32_t vtot, uint16_t vblankExt) const {
+@@ -683,6 +703,12 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+         d->verticalSyncOffset = vtot - d->verticalActive - vsw - vbp;
+         d->verticalSyncPulseWidth = vsw;
+         d->verticalBlankingExtension = vblankExt;
++        // EDID DTD0 可能仅给出 60Hz（如 MNG007DA6-2 240Hz IPS）；须按 boot VTot 计算原生像素时钟，避免 60Hz 扩展 VTot 时钟翻四倍。
++        const uint32_t htot = d->horizontalActive + d->horizontalBlanking;
++        const uint32_t refVtot = fBootVtot ? fBootVtot : vtot;
++        if (htot && refVtot && fHz16 && (fHz16 >> 16) >= 200) {
++            d->pixelClock = ((UInt64)htot * (UInt64)refVtot * (UInt64)fHz16) >> 16;
++        }
+         d->minPixelClock = d->pixelClock;
+         d->maxPixelClock = d->pixelClock;
+         d->numLinks = 1;
+@@ -697,7 +723,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+     uint32_t fCurSrcW = 0, fCurSrcH = 0; IOLock *fCurImgLock = nullptr;
+     uint32_t fCurSlotRows[3] = { XIFB_CUR_DIM, XIFB_CUR_DIM, XIFB_CUR_DIM };
+     uint32_t fCurOkCnt = 0, fCurDecCnt = 0, fCurLastW = 0, fCurLastH = 0, fCurMaxW = 0, fCurMaxH = 0;
+-    bool fPanelBlank = false; uint32_t fSavedPlaneCtl = 0; int fSavedBlLevel = -1; IOLock *fBlankLock = nullptr;
++    bool fPanelBlank = false; uint32_t fSavedPlaneCtl = 0; int fSavedBlLevel = -1; uint32_t fSavedBlCtl = 0, fSavedPpCtl = 0; IOLock *fBlankLock = nullptr;
+     uint64_t fCurPte[3][kCurPages] = {};
+     uint32_t fCurActiveSlot = 0, fCurScanSlot = 0, fCurArmedFrame = 0;
+     uint8_t fCurSlotCount = 1;
+@@ -1058,6 +1084,12 @@ public:
+             uint32_t ctl = rd(XIFB_P1_CTL);
+             if (ctl & 0x80000000u) fSavedPlaneCtl = ctl;
+             fSavedBlLevel = xifbBlGet();
++            const uint32_t blCtlBefore = gBlRegs ? gBlRegs[XIFB_BL_CTL / 4] : 0;
++            const uint32_t ppCtlBefore = rd(XIFB_PP_CONTROL);
++            if (gAuxMode != 1) {
++                fSavedBlCtl = blCtlBefore;
++                fSavedPpCtl = ppCtlBefore;
++            }
+             fPanelBlank = true; gPanelBlank = 1;
+             if (fCurLock) {
+                 IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+@@ -1068,22 +1100,58 @@ public:
+                 wr(XIFB_P1_CTL, fSavedPlaneCtl & ~0x80000000u);
+                 wr(XIFB_P1_SURF, rd(XIFB_P1_SURF));
+             }
+-            if (gAuxMode == 1) xifbAuxSetZero();
+-            else if (xifbBlFreq() && gBlRegs) gBlRegs[XIFB_BL_DUTY / 4] = 0;
+-            XIFBLOG("display sleep: OLED blanked (saved ctl %08x, bl %d)", fSavedPlaneCtl, fSavedBlLevel);
++            if (gAuxMode == 1) {
++                xifbAuxSetZero();
++            } else {
++                // IPS LCD 仅置 DUTY=0 不会关断背光；按 i915 顺序先清 EDP_BLC_ENABLE（保留 PANEL_POWER_ON），再关 PWM_ENABLE。
++                if (ppCtlBefore & XIFB_EDP_BLC_ENABLE) {
++                    wr(XIFB_PP_CONTROL, ppCtlBefore & ~XIFB_EDP_BLC_ENABLE);
++                    (void)rd(XIFB_PP_CONTROL);
++                }
++                if (gBlRegs && (blCtlBefore & XIFB_BL_PWM_ENABLE)) {
++                    gBlRegs[XIFB_BL_DUTY / 4] = 0;
++                    gBlRegs[XIFB_BL_CTL / 4] = blCtlBefore & ~XIFB_BL_PWM_ENABLE;
++                    (void)gBlRegs[XIFB_BL_CTL / 4];
++                }
++            }
++            XIFBLOG("display sleep: panel blanked (saved ctl %08x, bl %d, blCtl %08x->%08x, freq %u duty %u, ppCtl %08x->%08x, bl1 %08x pp1 %08x)",
++                    fSavedPlaneCtl, fSavedBlLevel, blCtlBefore, gBlRegs ? gBlRegs[XIFB_BL_CTL / 4] : 0,
++                    gBlRegs ? gBlRegs[XIFB_BL_FREQ / 4] : 0, gBlRegs ? gBlRegs[XIFB_BL_DUTY / 4] : 0,
++                    ppCtlBefore, rd(XIFB_PP_CONTROL), rd(0xc8350u), rd(0xc7304u));
+         } else {
+             fPanelBlank = false; gPanelBlank = 0;
+             if (fSavedPlaneCtl & 0x80000000u) {
+                 wr(XIFB_P1_CTL, fSavedPlaneCtl);
+                 wr(XIFB_P1_SURF, rd(XIFB_P1_SURF));
++                waitFrame();
+             }
+             if (fCurReady && fCurDdb && fCurLock) {
+                 IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                 curPtes(fCurActiveSlot); curRegs(fCurX, fCurY, fCurVis && fCurImg);
+                 IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+             }
+-            if (fSavedBlLevel >= 0) { xifbBlSetRaw((uint32_t)fSavedBlLevel); fSavedBlLevel = -1; }
+-            XIFBLOG("display wake: OLED restored (ctl %08x)", fSavedPlaneCtl);
++            if (gAuxMode == 1) {
++                if (fSavedBlLevel >= 0) { xifbBlSetRaw((uint32_t)fSavedBlLevel); fSavedBlLevel = -1; }
++            } else {
++                // 先恢复占空比与 PWM_ENABLE，最后再打开 EDP_BLC_ENABLE 以避免唤醒闪烁。
++                if (gBlRegs && fSavedBlCtl) {
++                    const uint32_t freq = gBlRegs[XIFB_BL_FREQ / 4];
++                    if (freq && fSavedBlLevel >= 0) {
++                        uint32_t lv = (uint32_t)(fSavedBlLevel > XIFB_BL_MAX ? XIFB_BL_MAX : fSavedBlLevel);
++                        gBlRegs[XIFB_BL_DUTY / 4] = (uint32_t)((uint64_t)freq * (10 + (uint64_t)lv * 990 / XIFB_BL_MAX) / 1000);
++                    }
++                    gBlRegs[XIFB_BL_CTL / 4] = fSavedBlCtl;
++                    (void)gBlRegs[XIFB_BL_CTL / 4];
++                }
++                if (fSavedBlLevel >= 0) { xifbBlSetRaw((uint32_t)fSavedBlLevel); fSavedBlLevel = -1; }
++                if (fSavedPpCtl & XIFB_EDP_BLC_ENABLE) {
++                    wr(XIFB_PP_CONTROL, rd(XIFB_PP_CONTROL) | XIFB_EDP_BLC_ENABLE);
++                    (void)rd(XIFB_PP_CONTROL);
++                }
++                fSavedBlCtl = 0; fSavedPpCtl = 0;
++            }
++            XIFBLOG("display wake: panel restored (ctl %08x, blCtl %08x, ppCtl %08x)",
++                    fSavedPlaneCtl, gBlRegs ? gBlRegs[XIFB_BL_CTL / 4] : 0, rd(XIFB_PP_CONTROL));
+         }
+         if (fBlankLock) IOLockUnlock(fBlankLock);
+     }
+@@ -1216,7 +1284,7 @@ public:
+             int no10 = 0, val10 = 1, novrr = 0;
+             if (PE_parse_boot_argn("-xeintelfbno10bit", &no10, sizeof no10)) g10Bit = 0;
+             else if (PE_parse_boot_argn("xeintelfb10bit", &val10, sizeof val10)) g10Bit = val10 ? 1 : 0;
+-            if (PE_parse_boot_argn("-xeintelfbnovrr", &novrr, sizeof novrr)) { gVrrModes = 0; gProMotion = 0; }
++            if (PE_parse_boot_argn("-xeintelfbnovrr", &novrr, sizeof novrr) || (fHz16 >> 16) >= 200) { gVrrModes = 0; gProMotion = 0; }
+         }
+         { static bool curReg; if (!curReg) { curReg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_cursor_scale); sysctl_register_oid(&sysctl__debug_xeintelfb_blank); sysctl_register_oid(&sysctl__debug_xeintelfb_mux_park); sysctl_register_oid(&sysctl__debug_xeintelfb_10bit); sysctl_register_oid(&sysctl__debug_xeintelfb_promotion); sysctl_register_oid(&sysctl__debug_xeintelfb_idle_ms); sysctl_register_oid(&sysctl__debug_xeintelfb_rr_hw); sysctl_register_oid(&sysctl__debug_xeintelfb_vrr_modes); sysctl_register_oid(&sysctl__debug_xeintelfb_hw_hz); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_info); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_sync); } }
+         if (fCurWanted) curArm();   // <lab> Legion: langsung siap; Zenbook: menunggu framebuffer dipindah
+@@ -1224,7 +1292,7 @@ public:
+             gBlRegs = fR;
+             if (!xifbBlFreq()) xifbAuxProbe();   // <auxbl> OLED: brightness over DP AUX
+             static bool reg; if (!reg) { reg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_brightness); sysctl_register_oid(&sysctl__debug_xeintelfb_dpcd); sysctl_register_oid(&sysctl__debug_xeintelfb_brightness_restored); }
+-            { const int sv = xifbBlLoad(); if (sv >= 0 && xifbBlGet() >= 0 && xifbBlSetRaw((uint32_t)sv)) { gBlRestored = 1; XIFBLOG("backlight: level %d of %d restored from NVRAM", sv, XIFB_BL_MAX); } else XIFBLOG("backlight: no saved level (%d)", sv); }
++            { const int sv = xifbBlLoad(); if (sv > 0 && xifbBlGet() >= 0 && xifbBlSetRaw((uint32_t)sv)) { gBlRestored = 1; XIFBLOG("backlight: level %d of %d restored from NVRAM", sv, XIFB_BL_MAX); } else XIFBLOG("backlight: no usable saved level (%d)", sv); }
+             XIFBLOG("backlight: PWM %s, period %u, AUX mode %d, brightness %d of %d", xifbBlFreq() ? "on" : "OFF", xifbBlFreq(), gAuxMode, xifbBlGet(), XIFB_BL_MAX);
+         }
+         if (xifbBlGet() >= 0) xifbBlAttachHandler(this);   // <auxbl> before the display starts and searches under its framebuffer
+@@ -1303,7 +1371,7 @@ public:
+                 fBootVtot = 1632u;
+             }
+             fCurVtot = fBootVtot; fHwVtot = fBootVtot;
+-            fCurVblankExt = (gVrrModes && fNativeW == 2560 && fNativeH == 1600 && (fHz16 >> 16) >= 160) ? (uint16_t)(4488u - fBootVtot) : 0u;
++            fCurVblankExt = (gVrrModes && fNativeW == 2560 && fNativeH == 1600 && (fHz16 >> 16) >= 160 && (fHz16 >> 16) < 200) ? (uint16_t)(4488u - fBootVtot) : 0u;
+             nanoseconds_to_absolutetime(500000000ull, &fIdleThreshAbs);
+             fLastActivityAbs = mach_absolute_time();
+             int nohidpi = 0;
+@@ -1521,9 +1589,11 @@ public:
+             if (rd(0x60a70) & 0x80000000u) wr(0x60a70, 0xc0000000u);
+         }
+         (void)rd(0x6000c);
++        const uint16_t prevVtot = fHwVtot;
+         fHwVtot = vtot;
+         fHwSwitchAtSyn = fVblSynthetic;
+         if (fRrLock) IOLockUnlock(fRrLock);
++        XIFBLOG("LRR: Pipe A VTot %u -> %u (rVtot=%08x rVsyn=%08x)", prevVtot, vtot, rVtot, rVsyn);
+         return true;
+     }
+     int fastHwHz100() {
+@@ -1739,6 +1809,33 @@ public:
+         }
+         return IONDRVFramebuffer::registerPowerDriver(controllingDriver, powerStates, numberOfStates);
+     }
++    // IONDRVFramebuffer 电源态为 0=off、1=doze(息屏)、2=on；须转发父类以保持 IOPowerManagement 状态机同步。
++    IOReturn setPowerState(unsigned long ordinal, IOService *whatDevice) override {
++        XIFBLOG("setPowerState(%lu)", ordinal);
++        if (ordinal <= 1) {
++            setPanelBlank(true);
++            handleEvent(kIOFBNotifyWillPowerOff);
++        } else {
++            handleEvent(kIOFBNotifyDidPowerOn);
++            setPanelBlank(false);
++        }
++        return IONDRVFramebuffer::setPowerState(ordinal, whatDevice);
++    }
++    IOReturn setAttribute(IOSelect attr, uintptr_t value) override {
++        if (attr == kIOPowerAttribute) {
++            XIFBLOG("setAttribute(kIOPowerAttribute, %lu)", (unsigned long)value);
++            if (value == 0) {
++                setPanelBlank(true);
++                handleEvent(kIOFBNotifyWillPowerOff);
++            } else {
++                handleEvent(kIOFBNotifyDidPowerOn);
++                setPanelBlank(false);
++            }
++            IOReturn r = IONDRVFramebuffer::setAttribute(attr, value);
++            return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
++        }
++        return IONDRVFramebuffer::setAttribute(attr, value);
++    }
+     IOReturn setAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t value) override {
+         if (attr == kConnectionPower) {
+             if (fAllowSleep) logDisplayRegs(value == 0 ? "power-off-pre" : "power-on-pre");
+@@ -1881,7 +1978,7 @@ public:
+     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
+         if (!info) return kIOReturnBadArgument;
+         const uint16_t bv = fBootVtot ? fBootVtot : 1632u;
+-        const uint16_t bext = (gVrrModes && fNativeW == 2560 && fNativeH == 1600 && (fHz16 >> 16) >= 160) ? (uint16_t)(4488u - bv) : 0u;
++        const uint16_t bext = (gVrrModes && fNativeW == 2560 && fNativeH == 1600 && (fHz16 >> 16) >= 160 && (fHz16 >> 16) < 200) ? (uint16_t)(4488u - bv) : 0u;
+         if (!fHiDpiOn || mode == fBootMode) {
+             IOReturn r = IONDRVFramebuffer::getTimingInfoForDisplayMode(mode, info);
+             if (fHiDpiOn && (r != kIOReturnSuccess || bext)) {
+@@ -2241,11 +2338,23 @@ public:
+             }
+             return xifbBlSet(v);
+         } else {
++            // AppleBacklightDisplay 息屏快捷键下发 dsyp=0，唤醒下发 dsyp=2；同步背光开关但返回 false 交由系统继续处理。
++            if (name && strcmp(name->getCStringNoCopy(), "dsyp") == 0) {
++                if (value == 0) {
++                    if (gXifbMain) gXifbMain->setPanelBlank(true);
++                    XIFBLOG("backlight: dsyp = 0 -> panel blanked");
++                } else if (gPanelBlank && gXifbMain) {
++                    gXifbMain->setPanelBlank(false);
++                    XIFBLOG("backlight: dsyp = %u -> panel woken", (unsigned)value);
++                }
++                return false;
++            }
+             static unsigned m; if (m++ < 40) XIFBLOG("backlight: not ours: %s = %u", name ? name->getCStringNoCopy() : "?", (unsigned)value);
+             return false;
+         }
+         static unsigned n; if (n++ < 40 || n % 200 == 0) XIFBLOG("backlight: %s = %u/%u -> %u of %d [%u]", name->getCStringNoCopy(), (unsigned)value, logMax, v, XIFB_BL_MAX, n);
+-        if (v > 0 && gPanelBlank && gXifbMain) {
++        // 亮度滑块拉到最左 (brightness-probe=0) 仅降至最低 1% PWM，不关断背光；息屏由 dsyp=0 / setPowerState(<=1) 控制。
++        if (gPanelBlank && gXifbMain) {
+             gXifbMain->setPanelBlank(false);
+             XIFBLOG("backlight: %s = %u -> panel woken", name->getCStringNoCopy(), (unsigned)v);
+         }

@@ -1,0 +1,372 @@
+diff --git a/daemon/legion-dgpu b/daemon/legion-dgpu
+index 476eb9a..7cced5b 100755
+--- a/daemon/legion-dgpu
++++ b/daemon/legion-dgpu
+@@ -95,7 +95,7 @@ cmd_status() {
+     [ -n "$ws_pid" ] || ws_pid="none"
+     [ -e "$AUTO_OFF" ] && auto_mode="disabled ($AUTO_OFF)" || auto_mode="enabled"
+     if ioreg -r -n PXSX@0 -d 1 2>/dev/null | grep -q "\"vendor-id\" = <de100000>"; then
+-        dgpu_pci="present (3:0:0, 10de:2d58)"
++        dgpu_pci="present (2:0:0, 10de:2d59)"
+     else
+         dgpu_pci="off / absent"
+     fi
+@@ -111,7 +111,7 @@ cmd_status() {
+     echo "iGPU headless    : $igpu_hl (0 = owns desktop)"
+     echo "iGPU xeflip      : $xeflip"
+     echo "LegionHybrid arm : $armed"
+-    echo "RTX 5070 PCI     : $dgpu_pci"
++    echo "RTX 5060 PCI     : $dgpu_pci"
+     echo "NVAccel headless : $dgpu_hl (0 = external display, 1 = headless offload)"
+     echo "dGPU iop_flip    : $(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo unset)"
+     echo "dGPU iop_ok/flips: $(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo 0) / $(sysctl -n debug.nvaccel_iop_flips 2>/dev/null || echo 0)"
+diff --git a/daemon/xegfx-displayd.m b/daemon/xegfx-displayd.m
+index 4d99ff0..88893cd 100644
+--- a/daemon/xegfx-displayd.m
++++ b/daemon/xegfx-displayd.m
+@@ -1127,8 +1127,8 @@ static void check_display_modes(bool fromCallback) {
+                     if (hasPreset && thz <= 0.0) {
+                         thz = max_refresh_for_resolution(d, tw, th, tpw, tph);
+                     } else if (!hasPreset && curW <= 1280 && curH <= 800) {
+-                        double bhz = max_refresh_for_resolution(d, 1920, 1200, 3840, 2400);
+-                        if (bhz >= 60.0) { tw = 1920; th = 1200; tpw = 3840; tph = 2400; thz = bhz; hasPreset = true; }
++                        double bhz = max_refresh_for_resolution(d, 1600, 1000, 3200, 2000);
++                        if (bhz >= 60.0) { tw = 1600; th = 1000; tpw = 3200; tph = 2000; thz = bhz; hasPreset = true; }
+                     }
+                     if (hasPreset) {
+                         bool matchesPreset = (curW == tw && curH == th && curPW == tpw && curPH == tph &&
+@@ -1255,9 +1255,9 @@ static void check_display_modes(bool fromCallback) {
+         SavedMode *sm = find_or_alloc_saved(d, vendor, model, builtin);
+         if (sm && sm->width == 0) {
+             if (builtin && curW <= 1280 && curH <= 800) {
+-                sm->width = 1920; sm->height = 1200;
+-                sm->pixelWidth = 3840; sm->pixelHeight = 2400;
+-                sm->refreshRate = max_refresh_for_resolution(d, 1920, 1200, 3840, 2400);
++                sm->width = 1600; sm->height = 1000;
++                sm->pixelWidth = 3200; sm->pixelHeight = 2000;
++                sm->refreshRate = max_refresh_for_resolution(d, 1600, 1000, 3200, 2000);
+             } else {
+                 sm->width = curW; sm->height = curH;
+                 sm->pixelWidth = curPW; sm->pixelHeight = curPH;
+@@ -1417,7 +1417,7 @@ static int read_idle_limit_sec(void) {
+         }
+     }
+     int bootIdle = read_bootarg_idle_sec();
+-    g_cached_idle_limit = (bootIdle >= 0) ? bootIdle : 1200; /* Default 20 minutes OLED burn-in protection */
++    g_cached_idle_limit = (bootIdle >= 0) ? bootIdle : 0; /* IPS LCD (MNG007DA6-2): OLED idle blank off by default */
+     return g_cached_idle_limit;
+ }
+ 
+@@ -1570,7 +1570,7 @@ static void sync_promotion_power_policy(void) {
+         int want = (ac == 1) ? 0 : 1;
+         if (cur >= 0 && cur != want && sys_set_int("debug.xeintelfb_promotion", want)) {
+             dlog("promotion: power=%s -> debug.xeintelfb_promotion %d -> %d",
+-                 ac ? "AC (locked 165Hz)" : "Battery (adaptive 60-165Hz)", cur, want);
++                 ac ? "AC (locked 240Hz)" : "Battery (adaptive 60-240Hz)", cur, want);
+         }
+     }
+     if (access("/Library/XeGfx/desktop/slpc-manual", F_OK) != 0 &&
+diff --git a/kext/legionhybrid.cpp b/kext/legionhybrid.cpp
+index 7d5c2f7..c3caf57 100644
+--- a/kext/legionhybrid.cpp
++++ b/kext/legionhybrid.cpp
+@@ -212,6 +212,18 @@ static IOReturn dsm(const char *path, const char *uuid, uint32_t rev, uint32_t f
+ 
+ // ---- PCI ----
+ 
++static const char *lh_strnstr(const char *hay, const char *needle, size_t maxLen)
++{
++    if (!hay || !needle) return nullptr;
++    size_t nlen = strlen(needle);
++    if (nlen == 0) return hay;
++    for (size_t i = 0; i < maxLen && hay[i] != '\0'; i++) {
++        if (i + nlen > maxLen) return nullptr;
++        if (strncmp(hay + i, needle, nlen) == 0) return hay + i;
++    }
++    return nullptr;
++}
++
+ static IOPCIDevice *pciByAcpi(const char *suffix)
+ {
+     IOPCIDevice *found = nullptr;
+@@ -220,7 +232,7 @@ static IOPCIDevice *pciByAcpi(const char *suffix)
+             while (OSObject *o = it->getNextObject()) {
+                 IOPCIDevice *d = OSDynamicCast(IOPCIDevice, o);
+                 OSString *ap = d ? OSDynamicCast(OSString, d->getProperty("acpi-path")) : nullptr;
+-                if (ap && strnstr(ap->getCStringNoCopy(), suffix, ap->getLength() + 1)) { found = d; found->retain(); break; }
++                if (ap && lh_strnstr(ap->getCStringNoCopy(), suffix, ap->getLength() + 1)) { found = d; found->retain(); break; }
+             }
+             it->release();
+         }
+@@ -254,6 +266,35 @@ static IOPCIDevice *pciRp01()
+     return rp ? rp : pciByAcpi(kRP01Alt);
+ }
+ 
++static IOPCIDevice *pciNhda()
++{
++    if (IOPCIDevice *byAcpi = pciByAcpi(kNHDAPci)) return byAcpi;
++    IOPCIDevice *rp = pciRp01();
++    if (!rp) return nullptr;
++    const uint8_t secBus = rp->configRead8(0x19);
++    rp->release();
++    if (secBus == 0 || secBus == 0xff) return nullptr;
++    IOPCIDevice *found = nullptr;
++    if (OSDictionary *m = IOService::serviceMatching("IOPCIDevice")) {
++        if (OSIterator *it = IOService::getMatchingServices(m)) {
++            while (OSObject *o = it->getNextObject()) {
++                IOPCIDevice *d = OSDynamicCast(IOPCIDevice, o);
++                if (!d || d->getBusNumber() != secBus) continue;
++                if (d->configRead16(kIOPCIConfigVendorID) == 0x10de &&
++                    d->configRead8(kIOPCIConfigClassCode + 2) == 0x04 &&
++                    d->configRead8(kIOPCIConfigClassCode + 1) == 0x03) {
++                    found = d;
++                    found->retain();
++                    break;
++                }
++            }
++            it->release();
++        }
++        m->release();
++    }
++    return found;
++}
++
+ static void rp01Link()
+ {
+     IOPCIDevice *rp = pciRp01();
+@@ -356,6 +397,23 @@ static IONotifier *gNvFbPublishNotifier = nullptr;
+ static thread_call_t gHpdNotifyCall = nullptr;
+ static thread_call_t gFbProbeCall = nullptr;
+ static thread_call_t gFbArmCall = nullptr;
++// 第三方 kext 不能链接 com.apple.kpi.private；用公共 thread_call_cancel 配合停机与在途计数安全收尾。
++static int32_t gStopping = 0;
++static int32_t gCallInFlight = 0;
++struct LhCallGuard {
++    bool entered = false;
++    LhCallGuard() {
++        __atomic_fetch_add(&gCallInFlight, 1, __ATOMIC_ACQ_REL);
++        if (__atomic_load_n(&gStopping, __ATOMIC_ACQUIRE) != 0) {
++            __atomic_fetch_sub(&gCallInFlight, 1, __ATOMIC_RELEASE);
++            return;
++        }
++        entered = true;
++    }
++    ~LhCallGuard() {
++        if (entered) __atomic_fetch_sub(&gCallInFlight, 1, __ATOMIC_RELEASE);
++    }
++};
+ static int gFbProbeLeft = 0;
+ static int gFbArmRetries = 0;
+ static volatile bool gNeedsWakeReflip = false;
+@@ -449,6 +507,8 @@ static void restoreRp01BridgeAndClearSlotStat(IOPCIDevice *rp)
+ 
+ static void hpdNotifyFire(thread_call_param_t, thread_call_param_t)
+ {
++    LhCallGuard callGuard;
++    if (!callGuard.entered) return;
+     IOService *res = IOService::getResourceService();
+     if (!res) return;
+     OSNumber *seq = OSNumber::withNumber((unsigned long long)(uint32_t)gRtd3HpdSeq, 32);
+@@ -476,7 +536,7 @@ static IOReturn lhAcpiNotifyHandler(void *, void *, UInt32 messageType, IOServic
+         lhLog("ACPI notify on %s: code=0x%x (rtd3_state=D%d hpd_seq=%d)", pname, code, gRtd3State, gRtd3HpdSeq);
+         IOLog("LegionHybrid: ACPI notify on %s code=0x%x (rtd3_state=D%d hpd_seq=%d)\n",
+               pname, code, gRtd3State, gRtd3HpdSeq);
+-        if (gHpdNotifyCall) {
++        if (gHpdNotifyCall && !__atomic_load_n(&gStopping, __ATOMIC_ACQUIRE)) {
+             thread_call_enter(gHpdNotifyCall);
+         }
+         if (gArmed && gRtd3State == 0) {
+@@ -603,6 +663,23 @@ struct NvFbLayout {
+ };
+ 
+ static const NvFbLayout kNvFbLayouts[] = {
++    {
++        "3.4.1-polish",
++        0x1bd0u, 0x2a070u, 0x2430u,
++        0x90b0u,
++        0x2a4f0u,
++        { 0x55, 0x48, 0x89, 0xe5, 0xf6, 0x87, 0x6c, 0x55, 0x01, 0x00,
++          0x01, 0x75, 0x09, 0xf6, 0x87, 0x18, 0x04, 0x00, 0x00, 0x01 },
++        0x207b0u,
++        { 0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
++          0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x38, 0x01, 0x00, 0x00 },
++        0x19de0u,
++        { 0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
++          0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xa8, 0x01, 0x00, 0x00 },
++        0x0f980u,
++        { 0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
++          0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x49, 0x89, 0xfe },
++    },
+     {
+         "3.4.1",
+         0x1bf0u, 0x296a0u, 0x2450u,
+@@ -783,7 +860,7 @@ static bool lhKickNvrmHotplug(const char *why)
+ 
+ static void lhScheduleFbProbe(int count, uint32_t firstDelayMs)
+ {
+-    if (!gFbProbeCall) return;
++    if (!gFbProbeCall || __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE)) return;
+     gFbProbeLeft = count;
+     uint64_t dl = 0;
+     clock_interval_to_deadline(firstDelayMs, kMillisecondScale, &dl);
+@@ -792,7 +869,7 @@ static void lhScheduleFbProbe(int count, uint32_t firstDelayMs)
+ 
+ static void lhScheduleFbArm(uint32_t delayMs)
+ {
+-    if (!gFbArmCall) return;
++    if (!gFbArmCall || __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE)) return;
+     uint64_t dl = 0;
+     clock_interval_to_deadline(delayMs, kMillisecondScale, &dl);
+     thread_call_enter_delayed(gFbArmCall, dl);
+@@ -812,6 +889,8 @@ static int32_t gFbArmRunning = 0;
+ 
+ static void fbProbeFire(thread_call_param_t, thread_call_param_t)
+ {
++    LhCallGuard callGuard;
++    if (!callGuard.entered) return;
+     AtomicRunGuard guard(&gFbProbeRunning);
+     if (!guard.acquired) return;
+     if (gArmed && gRtd3State == 0) {
+@@ -824,7 +903,7 @@ static void fbProbeFire(thread_call_param_t, thread_call_param_t)
+             lhScheduleFbArm(150);
+             return;
+         }
+-        if (--gFbProbeLeft > 0 && gRtd3State == 0) {
++        if (--gFbProbeLeft > 0 && gRtd3State == 0 && !__atomic_load_n(&gStopping, __ATOMIC_ACQUIRE)) {
+             uint64_t dl = 0;
+             clock_interval_to_deadline(100, kMillisecondScale, &dl);
+             thread_call_enter_delayed(gFbProbeCall, dl);
+@@ -1278,6 +1357,8 @@ static bool lhRepublishWranglerGpu(const char *why, uint16_t overrideGpuId = 0)
+ 
+ static void fbArmFire(thread_call_param_t, thread_call_param_t)
+ {
++    LhCallGuard callGuard;
++    if (!callGuard.entered) return;
+     AtomicRunGuard guard(&gFbArmRunning);
+     if (!guard.acquired) return;
+     if (!gArmed || gRtd3State != 0) {
+@@ -1611,7 +1692,7 @@ static void restorePxsxConfig()
+ 
+ static void notifyNhdaDriver(uint32_t msg)
+ {
+-    IOPCIDevice *nhda = pciByAcpi(kNHDAPci);
++    IOPCIDevice *nhda = pciNhda();
+     if (!nhda) return;
+     OSIterator *it = nhda->getClientIterator();
+     if (it) {
+@@ -1628,7 +1709,7 @@ static void notifyNhdaDriver(uint32_t msg)
+ 
+ static void saveNhdaConfig()
+ {
+-    IOPCIDevice *nhda = pciByAcpi(kNHDAPci);
++    IOPCIDevice *nhda = pciNhda();
+     if (!nhda) return;
+     uint16_t vid = nhda->extendedConfigRead16(0x00);
+     if (vid == 0x10de) {
+@@ -1653,7 +1734,7 @@ static void saveNhdaConfig()
+ 
+ static void restoreNhdaConfig()
+ {
+-    IOPCIDevice *nhda = pciByAcpi(kNHDAPci);
++    IOPCIDevice *nhda = pciNhda();
+     if (!nhda) return;
+     if (nhda->extendedConfigRead16(0x00) != 0x10de) {
+         nhda->release();
+@@ -1705,7 +1786,7 @@ static void restoreNhdaConfig()
+ static bool matchRtd3Suffix(const char *name, const char *suffix)
+ {
+     if (!name || !suffix) return false;
+-    if (!strnstr(name, "RP01", strlen(name)) && !strnstr(name, "NVRTD3", strlen(name))) return false;
++    if (!lh_strnstr(name, "RP01", strlen(name)) && !lh_strnstr(name, "NVRTD3", strlen(name))) return false;
+     size_t nl = strlen(name), sl = strlen(suffix);
+     return nl >= sl && !strcmp(name + nl - sl, suffix);
+ }
+@@ -2062,6 +2143,15 @@ struct NvrmLayout {
+ };
+ 
+ static const NvrmLayout kNvrmLayouts[] = {
++    {
++        "3.4.1-polish",
++        0x000010e0u, 0x00012a70u, 0x00001a00u,
++        0x0000bbc0u,
++        { 0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40,
++          0x48, 0x89, 0x7d, 0xc0, 0x48, 0x8d, 0x05 },
++        0x0fu, 0x13u, 0x5du, 0x12au,
++        0x00000730u, 0x2bu, 0x34u,
++    },
+     {
+         "3.4.1",
+         0x000010c0u, 0x000128b0u, 0x000019e0u,
+@@ -2446,6 +2536,8 @@ static int gWatchLeft;
+ static uint64_t gWatchLast = ~0ULL;
+ static void watchFire(thread_call_param_t, thread_call_param_t)
+ {
++    LhCallGuard callGuard;
++    if (!callGuard.entered) return;
+     if (!gNotifiersInstalled || ((!gRtd3Hooked || !gNvaHooked || !gNvrmHeadsHooked) && gArmed && gRtd3BootArg)) {
+         IOLockLock(gLock);
+         lhTryInstallRtd3Hook();
+@@ -2461,7 +2553,7 @@ static void watchFire(thread_call_param_t, thread_call_param_t)
+         }
+         rp->release();
+     }
+-    if (--gWatchLeft > 0) {
++    if (--gWatchLeft > 0 && !__atomic_load_n(&gStopping, __ATOMIC_ACQUIRE)) {
+         uint64_t dl; clock_interval_to_deadline(500, kMillisecondScale, &dl);
+         thread_call_enter_delayed(gWatch, dl);
+     }
+@@ -3082,16 +3174,18 @@ extern "C" kern_return_t _start(kmod_info_t *, void *)
+     gArmed = (PE_parse_boot_argn("legionhybrid", v, sizeof v) && !strncmp(v, "arm", 3)) ? 1 : 0;
+     int rtd3Val = 0;
+     gRtd3BootArg = (PE_parse_boot_argn("nvrtd3", &rtd3Val, sizeof rtd3Val) && rtd3Val == 1) ? 1 : 0;
+-    gHpdNotifyCall = thread_call_allocate_with_options(hpdNotifyFire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+-    gFbProbeCall = thread_call_allocate_with_options(fbProbeFire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+-    gFbArmCall = thread_call_allocate_with_options(fbArmFire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++    __atomic_store_n(&gStopping, 0, __ATOMIC_RELEASE);
++    __atomic_store_n(&gCallInFlight, 0, __ATOMIC_RELEASE);
++    gHpdNotifyCall = thread_call_allocate(hpdNotifyFire, nullptr);
++    gFbProbeCall = thread_call_allocate(fbProbeFire, nullptr);
++    gFbArmCall = thread_call_allocate(fbArmFire, nullptr);
+     gEmptyClients = OSArray::withCapacity(0);
+     if (!gHpdNotifyCall || !gFbProbeCall || !gFbArmCall || !gEmptyClients) {
+         lhCleanupStartResources();
+         return KERN_FAILURE;
+     }
+     lhRegister();
+-    if ((gWatch = thread_call_allocate_with_options(watchFire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE)) != nullptr) {
++    if ((gWatch = thread_call_allocate(watchFire, nullptr)) != nullptr) {
+         gWatchLeft = 600;
+         thread_call_enter(gWatch);
+     }
+@@ -3113,10 +3207,27 @@ extern "C" kern_return_t _stop(kmod_info_t *, void *)
+         IOLockLock(gRtd3Lock);
+         IOLockUnlock(gRtd3Lock);
+     }
+-    if (gWatch) { gWatchLeft = 0; thread_call_cancel_wait(gWatch); thread_call_free(gWatch); gWatch = nullptr; }
+-    if (gHpdNotifyCall) { thread_call_cancel_wait(gHpdNotifyCall); thread_call_free(gHpdNotifyCall); gHpdNotifyCall = nullptr; }
+-    if (gFbProbeCall) { gFbProbeLeft = 0; thread_call_cancel_wait(gFbProbeCall); thread_call_free(gFbProbeCall); gFbProbeCall = nullptr; }
+-    if (gFbArmCall) { thread_call_cancel_wait(gFbArmCall); thread_call_free(gFbArmCall); gFbArmCall = nullptr; }
++    __atomic_store_n(&gStopping, 1, __ATOMIC_RELEASE);
++    gWatchLeft = 0;
++    gFbProbeLeft = 0;
++    if (gWatch) thread_call_cancel(gWatch);
++    if (gHpdNotifyCall) thread_call_cancel(gHpdNotifyCall);
++    if (gFbProbeCall) thread_call_cancel(gFbProbeCall);
++    if (gFbArmCall) thread_call_cancel(gFbArmCall);
++    int waited = 0;
++    while (__atomic_load_n(&gCallInFlight, __ATOMIC_ACQUIRE) > 0 && waited < 500) {
++        IOSleep(10);
++        waited++;
++    }
++    if (__atomic_load_n(&gCallInFlight, __ATOMIC_ACQUIRE) == 0) {
++        if (gWatch) { thread_call_free(gWatch); gWatch = nullptr; }
++        if (gHpdNotifyCall) { thread_call_free(gHpdNotifyCall); gHpdNotifyCall = nullptr; }
++        if (gFbProbeCall) { thread_call_free(gFbProbeCall); gFbProbeCall = nullptr; }
++        if (gFbArmCall) { thread_call_free(gFbArmCall); gFbArmCall = nullptr; }
++    } else {
++        lhLog("stop: %d thread_call callback(s) still in flight after 5 s; skipping free",
++              __atomic_load_n(&gCallInFlight, __ATOMIC_ACQUIRE));
++    }
+     OSSafeReleaseNULL(gEmptyClients);
+     if (gLogLock) { IOLockFree(gLogLock); gLogLock = nullptr; }
+     if (gRtd3Lock) { IOLockFree(gRtd3Lock); gRtd3Lock = nullptr; }
