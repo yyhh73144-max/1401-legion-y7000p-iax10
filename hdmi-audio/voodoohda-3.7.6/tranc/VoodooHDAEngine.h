@@ -55,6 +55,8 @@ public:
 	UInt32					oldOutVolumeLeft;
 	UInt32					oldOutVolumeRight;
 	UInt32					oldInputGain;
+	int						mInputOssDev;
+	bool					mInputMuted;
 	bool					mOutputMuted;
 	bool					mEapdEnabled;
 	bool					mStreamActive;
@@ -91,6 +93,7 @@ public:
 	IOReturn muteChanged(IOAudioControl *muteControl, SInt32 oldValue, SInt32 newValue);
 
 	bool managesAnalogAmp() const;
+	int resolveInputOssDev(UInt32 *outOssMask) const;
 	void applyOutputVolumeAndEapd(PcmDevice *pcmDevice, UInt32 left, UInt32 right, bool muted);
 	void cancelAndReleaseIdleAmpTimer();
 	void syncAmpAfterResume();

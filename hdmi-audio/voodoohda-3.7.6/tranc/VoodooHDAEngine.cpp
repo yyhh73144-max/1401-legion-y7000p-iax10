@@ -132,6 +132,8 @@ bool VoodooHDAEngine::initWithChannel(Channel *channel)
 
 	mChannel = channel;
 	mIsInternalSpeaker = false;
+	mInputOssDev = SOUND_MIXER_MIC;
+	mInputMuted = false;
 	mOutputMuted = false;
 	mEapdEnabled = false;
 	mStreamActive = false;
@@ -172,6 +174,39 @@ bool VoodooHDAEngine::managesAnalogAmp() const
 	return mDevice && mChannel && mChannel->pcmDevice &&
 		!mUseSoftVolume && mChannel->direction == PCMDIR_PLAY &&
 		mDevice->mMixerDefaults[SOUND_MIXER_OGAIN] == 0;
+}
+
+// 按输入 assoc 实际绑定的 OSS 控件路由滑块与静音，避免 Line In / 内置麦误打到空的 SOUND_MIXER_MIC。
+int VoodooHDAEngine::resolveInputOssDev(UInt32 *outOssMask) const
+{
+	UInt32 assocMask = 0;
+	if (mDevice && mChannel && mChannel->funcGroup) {
+		AudioControl *control;
+		for (int i = 0; (control = mDevice->audioCtlEach(mChannel->funcGroup, i)); i++) {
+			if (control->enable == 0 || !(control->dir & HDA_CTL_IN) || !control->widget)
+				continue;
+			if (control->widget->bindAssoc == mChannel->assocNum)
+				assocMask |= control->ossmask;
+		}
+	}
+	int dev = SOUND_MIXER_MIC;
+	UInt32 mask = SOUND_MASK_MIC | SOUND_MASK_MONITOR;
+	if (assocMask & SOUND_MASK_RECLEV) {
+		dev = SOUND_MIXER_RECLEV;
+		mask = SOUND_MASK_RECLEV;
+	} else if (assocMask & SOUND_MASK_MIC) {
+		dev = SOUND_MIXER_MIC;
+		mask = SOUND_MASK_MIC;
+	} else if (assocMask & SOUND_MASK_MONITOR) {
+		dev = SOUND_MIXER_MONITOR;
+		mask = SOUND_MASK_MONITOR;
+	} else if (assocMask & SOUND_MASK_LINE) {
+		dev = SOUND_MIXER_LINE;
+		mask = SOUND_MASK_LINE;
+	}
+	if (outOssMask)
+		*outOssMask = mask;
+	return dev;
 }
 
 void VoodooHDAEngine::cancelAndReleaseIdleAmpTimer()
@@ -1166,8 +1201,10 @@ bool VoodooHDAEngine::createAudioControls()
 	}	
 	else if (direction == kIOAudioStreamDirectionInput) {
 		usage = kIOAudioControlUsageInput;
-		initOssDev = SOUND_MIXER_MIC;
-		initOssMask = SOUND_MASK_MIC | SOUND_MASK_MONITOR;
+		UInt32 resolvedMask = SOUND_MASK_MIC | SOUND_MASK_MONITOR;
+		mInputOssDev = resolveInputOssDev(&resolvedMask);
+		initOssDev = mInputOssDev;
+		initOssMask = static_cast<int>(resolvedMask);
 	}
 	else {
 		errorMsg("uknown direction\n");
@@ -1419,8 +1456,8 @@ IOReturn VoodooHDAEngine::volumeChanged(IOAudioControl *volumeControl, SInt32 ol
 			return kIOReturnSuccess;
 		}
 
-		int ossDev = ( getEngineDirection() == kIOAudioStreamDirectionOutput) ? SOUND_MIXER_VOLUME:
-		SOUND_MIXER_MIC;
+		int ossDev = (getEngineDirection() == kIOAudioStreamDirectionOutput) ?
+			SOUND_MIXER_VOLUME : mInputOssDev;
 
 		PcmDevice *pcmDevice = mChannel->pcmDevice;
 		
@@ -1456,11 +1493,13 @@ IOReturn VoodooHDAEngine::volumeChanged(IOAudioControl *volumeControl, SInt32 ol
 				}
 				
 				break;
-			case SOUND_MIXER_MIC:
-				oldInputGain = newValue;
-				mDevice->audioCtlOssMixerSet(pcmDevice, ossDev, newValue, newValue);
-				break;
 			default:
+				if (getEngineDirection() == kIOAudioStreamDirectionInput) {
+					oldInputGain = newValue;
+					if (mInputMuted)
+						break;
+					mDevice->audioCtlOssMixerSet(pcmDevice, ossDev, newValue, newValue);
+				}
 				break;
 		}
 		// cue8chalk: this seems to be needed when pin configs aren't set properly
@@ -1499,8 +1538,8 @@ IOReturn VoodooHDAEngine::muteChanged(IOAudioControl *muteControl, SInt32 oldVal
 		return kIOReturnSuccess;
 	}
     
-	int ossDev = ( getEngineDirection() == kIOAudioStreamDirectionOutput) ? SOUND_MIXER_VOLUME:
-																			SOUND_MIXER_MIC;
+	int ossDev = (getEngineDirection() == kIOAudioStreamDirectionOutput) ?
+		SOUND_MIXER_VOLUME : mInputOssDev;
     
 	PcmDevice *pcmDevice = mChannel->pcmDevice;
 	if (ossDev == SOUND_MIXER_VOLUME) {
@@ -1509,6 +1548,8 @@ IOReturn VoodooHDAEngine::muteChanged(IOAudioControl *muteControl, SInt32 oldVal
 			applyOutputVolumeAndEapd(pcmDevice, oldOutVolumeLeft, oldOutVolumeRight, mOutputMuted);
 			return kIOReturnSuccess;
 		}
+	} else {
+		mInputMuted = (newValue != 0);
 	}
     
 	if (newValue) {
